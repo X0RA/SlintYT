@@ -1,5 +1,7 @@
 mod commands;
 mod gl;
+#[cfg(target_os = "linux")]
+mod linux_inhibitor;
 pub(crate) mod media_keys;
 mod native;
 pub(crate) mod progress;
@@ -7,10 +9,13 @@ mod quality;
 mod queue;
 mod render;
 mod resolve;
+mod sleep_inhibitor;
 #[cfg(test)]
 mod smoke;
 pub(crate) mod storyboard;
 mod subtitles;
+#[cfg(target_os = "linux")]
+mod wayland_inhibitor;
 
 use crate::{AppState, AppWindow};
 use commands::Command;
@@ -26,6 +31,7 @@ pub struct Playback {
     preferences: Arc<RwLock<crate::playback_settings::Preferences>>,
     automatic_selection: Mutex<crate::playback_settings::StreamSelection>,
     engine: Option<Arc<Mpv>>,
+    inhibitor: Arc<sleep_inhibitor::SleepInhibitor>,
     progress: RwLock<Option<Arc<progress::Client>>>,
     report_tasks: progress::Tasks,
     progress_recover: RwLock<Option<progress::Recover>>,
@@ -145,6 +151,9 @@ fn show_qualities(app: &AppWindow, owner: &Arc<Playback>, catalogue: quality::Ca
 
 impl Drop for Playback {
     fn drop(&mut self) {
+        if let Some(worker) = self.inhibitor.begin_shutdown() {
+            let _ = worker.join();
+        }
         if let Some(task) = self.task.get_mut().unwrap().take() {
             task.abort();
         }
@@ -194,6 +203,12 @@ impl Playback {
     }
 
     pub async fn shutdown(&self) {
+        if let Some(worker) = self.inhibitor.begin_shutdown() {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = worker.join();
+            })
+            .await;
+        }
         self.cancel_prefetch();
         if let Some(task) = self.subtitle_task.lock().unwrap().take() {
             task.abort();
@@ -216,6 +231,7 @@ impl Playback {
     /// Forgets the account entirely, used when its saved profile is removed.
     pub fn clear_session(&self) {
         self.cancel();
+        self.inhibitor.release();
         self.forget_preview();
         self.set_progress_recoverer(None);
         *self.progress.write().unwrap() = None;
@@ -226,6 +242,7 @@ impl Playback {
 
     pub fn set_cookies(&self, cookies: Arc<str>) {
         self.cancel();
+        self.inhibitor.release();
         self.forget_preview();
         self.set_progress_recoverer(None);
         *self.progress.write().unwrap() = None;
@@ -616,6 +633,7 @@ impl Playback {
             state.set_player_duration(0.);
         }
         media_keys::refresh(app);
+        sleep_inhibitor::refresh(app);
         *self.selected.lock().unwrap() = start.quality.clone();
         if start.refresh {
             self.cache.lock().unwrap().invalidate(&id);
@@ -994,6 +1012,7 @@ fn fail(app: &AppWindow, message: &str) {
     state.set_player_subtitles_loading(false);
     state.set_player_error(message.into());
     media_keys::refresh(app);
+    sleep_inhibitor::refresh(app);
 }
 
 pub fn install(app: &AppWindow, runtime: Handle) -> Arc<Playback> {
@@ -1013,6 +1032,7 @@ pub fn install(app: &AppWindow, runtime: Handle) -> Arc<Playback> {
     .map(Arc::new);
     let epoch = Arc::new(AtomicU64::new(0));
     media_keys::init(runtime.clone());
+    let inhibitor = sleep_inhibitor::install(app);
     let report_tasks = progress::Tasks::default();
     let commands = engine.as_ref().map(|engine| {
         commands::start(
@@ -1036,6 +1056,7 @@ pub fn install(app: &AppWindow, runtime: Handle) -> Arc<Playback> {
             crate::playback_settings::Preferences::default().selection(),
         ),
         engine,
+        inhibitor,
         progress: RwLock::new(None),
         progress_recover: RwLock::new(None),
         progress_changed: tokio::sync::watch::channel(0).0,
@@ -1061,7 +1082,12 @@ pub fn install(app: &AppWindow, runtime: Handle) -> Arc<Playback> {
         frame_step: Arc::new(AtomicBool::new(false)),
     });
     if let Some(engine) = &player.engine {
-        register_renderer(app, engine.clone(), player.ready.clone());
+        register_renderer(
+            app,
+            engine.clone(),
+            player.ready.clone(),
+            player.inhibitor.clone(),
+        );
     }
     let state = app.global::<AppState>();
     let (weak, owner) = (app.as_weak(), player.clone());
@@ -1363,6 +1389,9 @@ pub fn install(app: &AppWindow, runtime: Handle) -> Arc<Playback> {
             state.set_player_fullscreen(false);
             app.window().set_fullscreen(false);
             media_keys::refresh(&app);
+            sleep_inhibitor::refresh(&app);
+        } else {
+            owner.inhibitor.release();
         }
     });
     let (weak, owner) = (app.as_weak(), player.clone());
@@ -1445,13 +1474,19 @@ pub fn install(app: &AppWindow, runtime: Handle) -> Arc<Playback> {
     player
 }
 
-fn register_renderer(app: &AppWindow, engine: Arc<Mpv>, ready: Arc<AtomicBool>) {
+fn register_renderer(
+    app: &AppWindow,
+    engine: Arc<Mpv>,
+    ready: Arc<AtomicBool>,
+    inhibitor: Arc<sleep_inhibitor::SleepInhibitor>,
+) {
     let weak = app.as_weak();
     let mut renderer: Option<render::Renderer> = None;
     let result = app
         .window()
         .set_rendering_notifier(move |state, api| match state {
             slint::RenderingState::RenderingSetup => {
+                inhibitor.on_surface_ready();
                 let slint::GraphicsAPI::NativeOpenGL { get_proc_address } = api else {
                     return;
                 };
@@ -1493,6 +1528,9 @@ fn register_renderer(app: &AppWindow, engine: Arc<Mpv>, ready: Arc<AtomicBool>) 
                 }
             }
             slint::RenderingState::RenderingTeardown => {
+                // Release the Wayland idle inhibitor synchronously before winit
+                // destroys wl_surface / wl_display.
+                inhibitor.on_surface_teardown();
                 ready.store(false, Ordering::Release);
                 // Slint holds its window state mutably during teardown. Clear
                 // the UI image later; setting it here requests a reentrant draw.

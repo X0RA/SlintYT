@@ -201,6 +201,7 @@ pub(super) fn publish(
         }
         if media {
             super::media_keys::refresh(&app);
+            super::sleep_inhibitor::refresh(&app);
         }
     });
 }

@@ -9,6 +9,7 @@ fn main() {
                     "app-content",
                     "bookmark-button",
                     "bookmarks-settings",
+                    "sponsorblock-settings",
                     "app-loading",
                     "browser-picker",
                     "video-feed",
@@ -41,7 +42,13 @@ fn main() {
                     "twitch-video-card",
                     "twitch-filter-bar",
                     "twitch-recent-menu",
-                    "seek-preview"
+                    "seek-preview",
+                    "theme-sync",
+                    "queue-panel",
+                    "mini-player",
+                    "youtube-filter-bar",
+                    "search-suggestions",
+                    "feed-filters-settings"
                 ]
                 .contains(&name.as_str()),
                 "Unknown SlintYT preview"

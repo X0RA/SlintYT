@@ -12,7 +12,7 @@ export component TwitchVideoCard inherits Rectangle {
     height: round(root.width * 9 / 16 / 1px) * 1px + 39px;
     VideoCard {
         video: {
-            id: root.item.id, title: root.item.title, channel: root.item.channel,
+            id: "twitch:" + root.item.id, title: root.item.title, channel: root.item.channel,
             metadata: root.item.stats + (root.item.game != "" ? " · " + root.item.game : ""),
             duration: root.item.duration, thumbnail: root.thumbnail,
             initials: root.item.initials, tone: root.item.tone, avatar: root.item.avatar,

@@ -1,0 +1,13 @@
+import { SponsorBlockSettings } from "../components/sponsorblock-settings.slint";
+export { ChapterData, TimelineSegment, AppState, BrowserProfile, VideoData, FeedSection, CommentData, Breadcrumb, LinkData } from "../state.slint";
+export component AppWindow inherits Window {
+    title: "SponsorBlock settings"; width: 540px; height: 520px; background: #18181b;
+    in-out property <bool> active: true;
+    in-out property <[int]> actions: [3,2,2,2,2,0,0,1];
+    VerticalLayout { alignment: start;
+        SponsorBlockSettings {
+            active: root.active; actions: root.actions;
+            change(i, v) => { if i == -1 { root.active = v != 0; } else { root.actions[i] = v; } }
+        }
+    }
+}

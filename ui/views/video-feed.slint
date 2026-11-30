@@ -9,6 +9,7 @@ import { ActionButton } from "../components/action-button.slint";
 import { Icon } from "../components/icon.slint";
 import { PillInput } from "../components/pill-input.slint";
 import { BackLink } from "../components/back-link.slint";
+import { YoutubeFilterBar } from "../components/youtube-filter-bar.slint";
 import { ChannelHeader } from "channel-header.slint";
 // Loads the next page while the list is scrolled near its end. A timer rather than a
 // change handler, so a page too short to scroll keeps loading until it fills the view.
@@ -24,7 +25,17 @@ export component VideoFeed inherits Rectangle {
     // Height of the floating search bar area. Lists that start the page scroll under it.
     in property <length> top-inset;
     private property <bool> list-first: AppState.videos.length > 0 && AppState.error == ""
-        && (AppState.view-kind == 0 || AppState.view-kind == 1 || AppState.view-kind == 3);
+        && AppState.view-kind == 0;
+    // Inline playlist management states.
+    private property <bool> create-pl-open: false;
+    private property <string> create-pl-title;
+    private property <int> create-pl-privacy: 0;
+    private property <bool> rename-pl-open: false;
+    private property <string> rename-pl-draft;
+    private property <bool> confirm-delete-pl: false;
+    private property <bool> editable-playlist: AppState.current-playlist != "" && AppState.current-playlist != "WL" && AppState.current-playlist != "LL";
+    private property <string> current-pl-watch: AppState.current-playlist;
+    changed current-pl-watch => { root.rename-pl-open = false; root.confirm-delete-pl = false; }
     // How far from the end of a list the next page starts loading.
     private property <length> preload: 1200px;
     private property <int> columns: max(1, min(4, floor((self.width - (AppState.view-kind == 1 && self.width > 700px ? 172px : 0px) + 20px) / (AppState.view-kind == 1 ? 270px : 310px))));
@@ -45,10 +56,77 @@ export component VideoFeed inherits Rectangle {
                 Choice { options: ["Most recently added", "Most recently played"]; label: "Sort bookmarks"; current-index: AppState.bookmark-sort; selected(index) => { AppState.set-bookmark-sort(index); } }
             }
             if AppState.bookmarks-note != "" : Text { text: AppState.bookmarks-note; color: Theme.muted; font-size: 13px; wrap: word-wrap; }
-            if AppState.bookmarks-error != "" : Text { text: AppState.bookmarks-error; color: #ffaaa5; font-size: 13px; wrap: word-wrap; }
+            if AppState.bookmarks-error != "" : Text { text: AppState.bookmarks-error; color: Theme.danger-fg; font-size: 13px; wrap: word-wrap; }
             if AppState.bookmark-destination-id == "" : ActionButton { text: "Choose destination in Settings"; clicked => { AppState.settings-open = true; } }
         }
-        if AppState.view-kind == 2 : Text { text: AppState.page-title; color: Theme.muted; font-size: 14px; }
+        if AppState.view-kind == 1 : HorizontalLayout {
+            spacing: 12px; cross-axis-alignment: center;
+            Text {
+                text: AppState.history-remote-query != "" ? "History matching “" + AppState.history-remote-query + "”" : "Watch history";
+                color: Theme.strong; font-size: 22px; font-weight: 700; overflow: elide; horizontal-stretch: 1;
+            }
+            PillInput {
+                width: min(300px, root.width * 0.48);
+                icon: "search";
+                placeholder: "Search watch history…";
+                text <=> AppState.history-filter;
+                edited(t) => { AppState.history-filter-changed(t); }
+                accepted(t) => { AppState.history-search-submit(t); }
+            }
+            if AppState.history-filter != "" || AppState.history-remote-query != "" : ActionButton {
+                height: 40px; text: "Clear"; quiet: true;
+                clicked => { AppState.history-search-clear(); }
+            }
+        }
+        if AppState.view-kind == 2 : VerticalLayout { spacing: 12px;
+            Text { text: AppState.page-title; color: Theme.muted; font-size: 14px; overflow: elide; }
+            YoutubeFilterBar {}
+        }
+        if AppState.view-kind == 3 : VerticalLayout { spacing: 12px;
+            HorizontalLayout { spacing: 12px; cross-axis-alignment: center;
+                Text { text: "Your playlists"; color: Theme.strong; font-size: 24px; font-weight: 700; horizontal-stretch: 1; }
+                ActionButton {
+                    height: 40px; text: root.create-pl-open ? "Cancel" : "+ New playlist"; outlined: true;
+                    clicked => {
+                        root.create-pl-open = !root.create-pl-open;
+                        root.create-pl-title = "";
+                        root.create-pl-privacy = 0;
+                    }
+                }
+            }
+            if root.create-pl-open : Rectangle {
+                background: Theme.surface; border-width: 1px; border-color: Theme.border; border-radius: 14px;
+                HorizontalLayout {
+                    padding: 12px; spacing: 10px; cross-axis-alignment: center;
+                    PillInput {
+                        horizontal-stretch: 1; height: 40px;
+                        placeholder: "New playlist title…";
+                        text <=> root.create-pl-title;
+                        accepted(t) => {
+                            if t != "" {
+                                AppState.create-playlist(t, root.create-pl-privacy, "");
+                                root.create-pl-title = "";
+                                root.create-pl-open = false;
+                            }
+                        }
+                    }
+                    Choice {
+                        label: "Privacy";
+                        options: ["Private", "Unlisted", "Public"];
+                        current-index <=> root.create-pl-privacy;
+                    }
+                    ActionButton {
+                        height: 40px; text: "Create"; primary: true;
+                        enabled: root.create-pl-title != "" && !AppState.action-busy;
+                        clicked => {
+                            AppState.create-playlist(root.create-pl-title, root.create-pl-privacy, "");
+                            root.create-pl-title = "";
+                            root.create-pl-open = false;
+                        }
+                    }
+                }
+            }
+        }
         if AppState.view-kind == 8 && AppState.channel-name != "" : ChannelHeader {}
         if AppState.view-kind == 5 : HorizontalLayout { alignment: end;
             ActionButton { height: 44px; text: "All channels  ›"; icon: "subscriptions"; clicked => { AppState.open-subscriptions(true); } }
@@ -67,24 +145,67 @@ export component VideoFeed inherits Rectangle {
                 BackLink { text: "All playlists"; clicked => { AppState.open-playlists(); } }
             }
             HorizontalLayout { spacing: root.width < 800px ? 16px : 24px; cross-axis-alignment: center;
-                Rectangle { width: root.width < 800px ? 72px : 104px; height: self.width; border-radius: root.width < 800px ? 20px : 28px; background: AppState.current-playlist == "WL" ? #3a3025 : AppState.current-playlist == "LL" ? #3d2834 : #26303e;
-                    Icon { width: parent.width * 0.32; height: self.width; name: AppState.current-playlist == "WL" ? "clock" : AppState.current-playlist == "LL" ? "heart" : "playlist"; tint: #e4e4e7; }
+                Rectangle { width: root.width < 800px ? 72px : 104px; height: self.width; border-radius: root.width < 800px ? 20px : 28px; background: AppState.current-playlist == "WL" ? (Theme.light ? #f5e9d8 : #3a3025) : AppState.current-playlist == "LL" ? (Theme.light ? #f6e1ea : #3d2834) : (Theme.light ? #dfe7f2 : #26303e);
+                    Icon { width: parent.width * 0.32; height: self.width; name: AppState.current-playlist == "WL" ? "clock" : AppState.current-playlist == "LL" ? "heart" : "playlist"; tint: Theme.text; }
                 }
                 VerticalLayout { horizontal-stretch: 1; alignment: center; spacing: 10px;
-                    Text { text: AppState.page-title; color: Theme.strong; font-size: root.width < 800px ? 30px : 40px; font-weight: 700; overflow: elide; }
+                    if !root.rename-pl-open : Text { text: AppState.page-title; color: Theme.strong; font-size: root.width < 800px ? 30px : 40px; font-weight: 700; overflow: elide; }
+                    if root.rename-pl-open : HorizontalLayout { spacing: 8px; cross-axis-alignment: center;
+                        PillInput {
+                            horizontal-stretch: 1; height: 40px;
+                            placeholder: "Playlist name…";
+                            text <=> root.rename-pl-draft;
+                            accepted(t) => {
+                                if t != "" {
+                                    AppState.rename-playlist(AppState.current-playlist, t);
+                                    root.rename-pl-open = false;
+                                }
+                            }
+                        }
+                        ActionButton {
+                            height: 40px; text: "Save"; primary: true;
+                            enabled: root.rename-pl-draft != "" && !AppState.action-busy;
+                            clicked => {
+                                AppState.rename-playlist(AppState.current-playlist, root.rename-pl-draft);
+                                root.rename-pl-open = false;
+                            }
+                        }
+                        ActionButton {
+                            height: 40px; text: "Cancel"; quiet: true;
+                            clicked => { root.rename-pl-open = false; }
+                        }
+                    }
                     Text { text: AppState.videos.length + (AppState.videos.length == 1 ? " video" : " videos") + (AppState.current-playlist == "WL" ? " · Saved for later" : AppState.current-playlist == "LL" ? " · Videos you liked" : ""); color: Theme.muted; font-size: 14px; overflow: elide; }
                 }
                 HorizontalLayout { spacing: 10px; cross-axis-alignment: center;
                     ActionButton { height: 48px; text: "Play all"; icon: "play"; icon-size: 16px; primary: true; enabled: AppState.videos.length > 0; clicked => { AppState.play-playlist(); } }
                     ActionButton { height: 48px; icon: "shuffle"; tip: "Shuffle"; active: AppState.playlist-shuffle; outlined: true; clicked => { AppState.playlist-shuffle = !AppState.playlist-shuffle; } }
                     ActionButton { height: 48px; icon: "link"; tip: "Copy playlist link"; outlined: true; clicked => { AppState.copy-link("https://www.youtube.com/playlist?list=" + AppState.current-playlist); } }
+                    if root.editable-playlist && !root.rename-pl-open : ActionButton {
+                        height: 48px; text: "Rename"; outlined: true; enabled: !AppState.action-busy;
+                        clicked => { root.rename-pl-draft = AppState.page-title; root.rename-pl-open = true; root.confirm-delete-pl = false; }
+                    }
+                    if root.editable-playlist && !root.confirm-delete-pl : ActionButton {
+                        height: 48px; text: "Delete"; outlined: true; enabled: !AppState.action-busy;
+                        clicked => { root.confirm-delete-pl = true; root.rename-pl-open = false; }
+                    }
+                    if root.editable-playlist && root.confirm-delete-pl : HorizontalLayout { spacing: 6px; cross-axis-alignment: center;
+                        ActionButton {
+                            height: 44px; text: "Confirm delete"; primary: true; enabled: !AppState.action-busy;
+                            clicked => { root.confirm-delete-pl = false; AppState.delete-playlist(AppState.current-playlist); }
+                        }
+                        ActionButton {
+                            height: 44px; text: "Cancel"; quiet: true;
+                            clicked => { root.confirm-delete-pl = false; }
+                        }
+                    }
                 }
             }
             Rectangle { height: 16px; }
         }
-        if AppState.error != "" : Rectangle { height: 60px; background: #301a1a; border-radius: 12px;
+        if AppState.error != "" : Rectangle { height: 60px; background: Theme.danger-bg; border-radius: 12px;
             HorizontalLayout { padding: 14px; spacing: 16px;
-                Text { text: AppState.error; color: #ffaaa5; font-size: 13px; wrap: word-wrap; }
+                Text { text: AppState.error; color: Theme.danger-fg; font-size: 13px; wrap: word-wrap; }
                 ActionButton { text: "Retry"; enabled: !AppState.busy; clicked => { AppState.reload(false); } }
             }
         }
@@ -189,8 +310,8 @@ export component VideoFeed inherits Rectangle {
     if AppState.busy && AppState.videos.length > 0 : Rectangle {
         x: (parent.width - self.width) / 2; y: parent.height - self.height - 16px;
         width: loading-layout.preferred-width; height: 40px; border-radius: 20px;
-        background: #18181bf0; border-width: 1px; border-color: Theme.border;
-        drop-shadow-color: #00000080; drop-shadow-blur: 16px; drop-shadow-offset-y: 6px;
+        background: Theme.light ? #fffffff0 : #18181bf0; border-width: 1px; border-color: Theme.border;
+        drop-shadow-color: Theme.light ? #0000001f : #00000080; drop-shadow-blur: 16px; drop-shadow-offset-y: 6px;
         loading-layout := HorizontalLayout { padding-left: 14px; padding-right: 16px; spacing: 10px; alignment: center; cross-axis-alignment: center;
             Spinner { width: 18px; height: 18px; }
             Text { text: "Loading…"; color: Theme.text; font-size: 13px; vertical-alignment: center; }

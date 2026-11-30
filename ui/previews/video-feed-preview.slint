@@ -1,6 +1,7 @@
 // Resize to compare integer card geometry at adjacent widths.
 // Subscriptions: hover the bare chevron after each heading, then toggle it.
 // Collapsed Today shows the right-facing chevron without a selected background or ring.
+import { Theme } from "../theme.slint";
 import { Button, Palette } from "std-widgets.slint";
 import { VideoFeed } from "../views/video-feed.slint";
 import { AppState } from "../state.slint";
@@ -9,7 +10,7 @@ export component AppWindow inherits Window {
     in-out property <bool> mock-bookmarked: true;
 
     title: "Video feed preview";
-    width: 1100px; height: 760px; background: #0f0f0f;
+    width: 1100px; height: 760px; background: Theme.background;
     init => {
         AppState.bookmarks-enabled = true;
         AppState.connected = true;
@@ -41,7 +42,8 @@ export component AppWindow inherits Window {
                 ]; } }
             Button { text: "Search"; clicked => { AppState.view-kind = 2; AppState.page-title = "Results for a long search query that should elide"; AppState.page-subtitle = "Videos and playlists from YouTube"; } }
             Button { text: "Playlists"; clicked => { AppState.view-kind = 3; AppState.page-title = "Your playlists"; AppState.videos = [{ id: "PL_mock", title: "A playlist", channel: "Example", metadata: "3 videos", playlist: true }]; } }
-            Button { text: "Playlist"; clicked => { AppState.view-kind = 4; AppState.page-title = "A playlist"; AppState.videos = [{ id: "abcdefghijk", title: "Building a desktop app with Rust and Slint", channel: "Example channel", metadata: "12K views · 2 days ago", duration: "24:10", thumbnail: @image-url("mock-thumbnail.svg"), watched: 1, watch-progress: 35 }, { id: "lmnopqrstuv", title: "A very long title that should wrap cleanly without hiding the channel or duration", channel: "Workshop", metadata: "3K views · 1 week ago", duration: "1:12:36", thumbnail: @image-url("mock-thumbnail.svg"), watched: 2, watch-progress: -1 }]; } }
+            Button { text: "Playlist"; clicked => { AppState.view-kind = 4; AppState.current-playlist = "PL_mock"; AppState.page-title = "A playlist"; AppState.videos = [{ id: "abcdefghijk", title: "Building a desktop app with Rust and Slint", channel: "Example channel", metadata: "12K views · 2 days ago", duration: "24:10", thumbnail: @image-url("mock-thumbnail.svg"), watched: 1, watch-progress: 35 }, { id: "lmnopqrstuv", title: "A very long title that should wrap cleanly without hiding the channel or duration", channel: "Workshop", metadata: "3K views · 1 week ago", duration: "1:12:36", thumbnail: @image-url("mock-thumbnail.svg"), watched: 2, watch-progress: -1 }]; } }
+            Button { text: "Watch later"; clicked => { AppState.view-kind = 4; AppState.current-playlist = "WL"; AppState.page-title = "Watch later"; AppState.videos = [{ id: "abcdefghijk", title: "Saved video", channel: "Workshop", duration: "12:10", thumbnail: @image-url("mock-thumbnail.svg") }]; } }
             Button { text: "Repeated playlist entries"; clicked => { AppState.view-kind = 4; AppState.page-title = "Playlist with repeated videos"; AppState.videos = [{id:"abcdefghijk",title:"First occurrence",set-id:"first"},{id:"lmnopqrstuv",title:"Second video",set-id:"second"},{id:"abcdefghijk",title:"Repeated occurrence",set-id:"third"},{id:"12345678901",title:"Last video",set-id:"fourth"}]; } }
             Button { text: "Empty"; clicked => { AppState.videos = []; AppState.error = ""; AppState.busy = false; } }
             Button { text: "Loading"; clicked => { AppState.busy = !AppState.busy; AppState.status = "Loading recommendations…"; } }
@@ -69,6 +71,7 @@ export component AppWindow inherits Window {
             Button { text: "Refresh failed"; clicked => { AppState.watch-note = "History refresh incomplete. Unconfirmed statuses are Unknown."; } }
             Button { text: "Refreshing page"; clicked => { AppState.refreshing = !AppState.refreshing; AppState.busy = false; } }
             Button { text: "Cache unavailable"; clicked => { AppState.watch-note = "Watch history up to date. History could not be cached on this device; it will be checked again next time."; } }
+            Button { text: Theme.light ? "Dark mode" : "Light mode"; clicked => { Theme.light = !Theme.light; } }
         }
         VideoFeed {}
     }

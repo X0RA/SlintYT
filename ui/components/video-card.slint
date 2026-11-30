@@ -66,7 +66,19 @@ export component VideoCard inherits Rectangle {
         }
     }
     Text { x: root.has-avatar ? 60px : 16px; y: 0px; width: parent.width - self.x - 16px; height: 39px; text: root.video.title; color: Theme.strong; font-size: 14px; font-weight: 600; overflow: elide; vertical-alignment: center; }
-    touch := TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => { root.activate(); } }
+    touch := TouchArea {
+        enabled: root.enabled; mouse-cursor: pointer;
+        clicked => { root.activate(); }
+        pointer-event(event) => {
+            if event.button == PointerEventButton.right && event.kind == PointerEventKind.up && !root.video.playlist {
+                AppState.open-card-menu(
+                    root.video,
+                    (self.absolute-position.x + self.mouse-x) / 1px,
+                    (self.absolute-position.y + self.mouse-y) / 1px,
+                );
+            }
+        }
+    }
     if root.has-avatar : Rectangle {
         x: 0px; y: 0px; width: 52px; height: 52px; background: Theme.card; border-radius: 28px;
         Avatar { x: 0px; y: 0px; initials: root.video.initials == "" ? "?" : root.video.initials; tone: root.video.tone; url: root.video.avatar; clickable: root.channel-links && root.video.channel-id != ""; label: "Open channel " + root.video.channel; clicked => { AppState.open-channel(root.video.channel-id, 0, 0, ""); } }

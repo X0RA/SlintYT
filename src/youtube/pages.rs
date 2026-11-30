@@ -74,6 +74,8 @@ pub fn item(v: VideoItem) -> Video {
         metadata,
         duration: if v.is_live {
             "LIVE".into()
+        } else if v.is_upcoming {
+            "UPCOMING".into()
         } else {
             v.duration
                 .map(|s| {
@@ -151,6 +153,46 @@ fn playlists(p: Paginator<PlaylistItem>) -> Page {
                 playlist: true,
                 thumbnail: image(&i.thumbnail),
                 ..Default::default()
+            })
+            .collect(),
+        continuation: p.ctoken,
+        visitor_data: p.visitor_data,
+        ..Default::default()
+    }
+}
+
+pub(super) fn youtube_item(item: rustypipe::model::YouTubeItem) -> Video {
+    match item {
+        rustypipe::model::YouTubeItem::Video(v) => self::item(v),
+        rustypipe::model::YouTubeItem::Playlist(p) => Video {
+            id: p.id,
+            title: p.name,
+            metadata: p
+                .video_count
+                .map(|n| format!("{n} videos"))
+                .unwrap_or_default(),
+            channel: p.channel.map(|c| c.name).unwrap_or_default(),
+            playlist: true,
+            thumbnail: image(&p.thumbnail),
+            ..Default::default()
+        },
+        rustypipe::model::YouTubeItem::Channel(c) => {
+            let mut v = channel_item(c);
+            v.subscribed = false;
+            v
+        }
+    }
+}
+
+pub(super) fn history_items(p: Paginator<rustypipe::model::HistoryItem<VideoItem>>) -> Page {
+    Page {
+        videos: p
+            .items
+            .into_iter()
+            .map(|h| {
+                let mut v = item(h.item);
+                v.group = h.playback_date_txt.unwrap_or_default();
+                v
             })
             .collect(),
         continuation: p.ctoken,

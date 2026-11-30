@@ -10,6 +10,8 @@ import { AppLoading } from "components/app-loading.slint";
 import { NavRail } from "components/nav-rail.slint";
 import { SyncMenu } from "components/sync-menu.slint";
 import { SearchBar } from "components/search-bar.slint";
+import { SearchSuggestions } from "components/search-suggestions.slint";
+import { MiniPlayer } from "components/mini-player.slint";
 import { ActionButton } from "components/action-button.slint";
 import { Avatar } from "components/avatar.slint";
 import { Icon } from "components/icon.slint";
@@ -29,14 +31,16 @@ export component AppContent inherits Rectangle {
     private property <int> confirm-remove: -2;
     private property <bool> menu-open: AppState.account-menu-open;
     changed menu-open => { root.confirm-remove = -2; }
-    private property <bool> player-active: AppState.player-open;
+    private property <bool> player-full: AppState.player-open && !AppState.player-minimized;
+    private property <bool> player-active: root.player-full;
     changed player-active => { if !root.player-active { app-keys.focus(); } }
     function navigate(kind: int) {
         app-keys.focus();
         AppState.account-menu-open = false;
         AppState.sync-menu-open = false;
         AppState.player-sidebar-open = false;
-        if AppState.player-open { AppState.player-close(); }
+        AppState.card-menu-open = false;
+        if AppState.player-open { AppState.player-minimize(); }
         if kind == 10 { AppState.twitch-user-open = false; }
         if root.active == kind && !AppState.settings-open { AppState.scroll-reset += 1; return; }
         AppState.settings-open = kind == 7;
@@ -54,7 +58,7 @@ export component AppContent inherits Rectangle {
     forward-focus: app-keys;
     app-keys := FocusScope {
     if AppState.initializing : AppLoading {}
-    if AppState.player-open : VideoPlayer {
+    if root.player-full : VideoPlayer {
         close => { AppState.player-breadcrumb(-1); }
         toggle => { AppState.player-toggle(); }
         seek(value) => { AppState.player-seek(value); }
@@ -65,11 +69,11 @@ export component AppContent inherits Rectangle {
         select-subtitle(index) => { AppState.player-select-subtitle(index); }
     }
     // The profile picker is a page of its own, without the rail or search bar.
-    if !AppState.initializing && !AppState.player-open && AppState.setup-open : BrowserPicker {}
-    if !AppState.initializing && !AppState.player-open && !AppState.setup-open : Rectangle {
+    if !AppState.initializing && !root.player-full && AppState.setup-open : BrowserPicker {}
+    if !AppState.initializing && !root.player-full && !AppState.setup-open : Rectangle {
         if !root.narrow : NavRail { x: 0px; y: 0px; width: 80px; height: parent.height; active: root.active; navigate(kind) => { root.navigate(kind); } }
         if root.narrow : NavRail { y: parent.height - 72px; width: parent.width; height: 72px; horizontal: true; active: root.active; navigate(kind) => { root.navigate(kind); } }
-        FocusScope {
+        browse-area := FocusScope {
             x: root.narrow ? 0px : 80px; y: 0px;
             width: parent.width - self.x; height: parent.height - (root.narrow ? 72px : 0px);
             VerticalLayout {
@@ -79,13 +83,40 @@ export component AppContent inherits Rectangle {
                 if !AppState.settings-open && AppState.twitch-open : TwitchPage {}
                 if !AppState.settings-open && !AppState.twitch-open : VideoFeed { top-inset: root.inset; }
             }
-            if !AppState.settings-open && !AppState.twitch-open : HorizontalLayout {
-                y: 24px; height: 48px; padding-left: root.narrow ? 16px : 32px; padding-right: self.padding-left; alignment: center;
-                search := SearchBar { width: min(600px, parent.width - parent.padding-left * 2); text <=> AppState.search-text; submitted(query) => { AppState.search(query); } }
+            if !AppState.settings-open && !AppState.twitch-open : Rectangle {
+                x: 0px; y: 0px; width: parent.width; height: parent.height;
+                HorizontalLayout {
+                    y: 24px; height: 48px; padding-left: root.narrow ? 16px : 32px; padding-right: self.padding-left; alignment: center;
+                    search := SearchBar {
+                        width: min(600px, parent.width - parent.padding-left * 2);
+                        text <=> AppState.search-text;
+                        edited(text) => { AppState.search-input-changed(text); }
+                        submitted(query) => { search.blur(); AppState.search(query); }
+                    }
+                }
+                if search.focused && (AppState.search-recent-items.length > 0 || AppState.search-suggestion-items.length > 0) : TouchArea {
+                    y: 78px; height: parent.height - self.y;
+                    clicked => { search.blur(); }
+                }
+                if search.focused && (AppState.search-recent-items.length > 0 || AppState.search-suggestion-items.length > 0) : SearchSuggestions {
+                    x: search.absolute-position.x - browse-area.absolute-position.x;
+                    y: 78px;
+                    width: search.width;
+                    picked(query) => {
+                        AppState.search-text = query;
+                        search.blur();
+                        AppState.search(query);
+                    }
+                }
             }
         }
     }
-    if AppState.player-sidebar-open && AppState.player-open : Rectangle {
+    if AppState.player-open && AppState.player-minimized && !AppState.initializing && !AppState.setup-open : MiniPlayer {
+        narrow: root.narrow;
+        x: parent.width - self.width - (root.narrow ? 12px : 20px);
+        y: parent.height - self.height - (root.narrow ? 84px : 20px);
+    }
+    if AppState.player-sidebar-open && root.player-full : Rectangle {
         background: #00000099;
         TouchArea { clicked => { AppState.player-sidebar-open = false; } }
         NavRail { x: 0px; y: 0px; width: 80px; height: parent.height; active: root.active; navigate(kind) => { root.navigate(kind); } }
@@ -209,11 +240,83 @@ export component AppContent inherits Rectangle {
             }
         }
     }
-    if AppState.toast != "" : Rectangle { x: (parent.width - self.width) / 2; y: parent.height - 72px; width: min(parent.width - 32px, toast-text.preferred-width + 36px); height: 42px; background: Theme.strong; border-radius: 24px;
-        toast-text := Text { text: AppState.toast; color: Theme.background; font-size: 13px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
+    // Shared root-hosted right-click context menu for video cards.
+    if AppState.card-menu-open && !AppState.initializing && !AppState.setup-open : Rectangle {
+        TouchArea { clicked => { AppState.card-menu-open = false; } }
+        card-menu := MenuSurface {
+            width: 230px;
+            height: card-menu-layout.preferred-height;
+            x: max(12px, min(parent.width - self.width - 12px, AppState.card-menu-x * 1px - root.absolute-position.x));
+            y: max(12px, min(parent.height - self.height - 12px, AppState.card-menu-y * 1px - root.absolute-position.y));
+            TouchArea {}
+            card-menu-layout := VerticalLayout {
+                padding: 6px; spacing: 0px;
+                MenuItem {
+                    text: "Play next"; icon: "play";
+                    clicked => {
+                        AppState.queue-add(AppState.card-menu-video, true);
+                        AppState.card-menu-open = false;
+                    }
+                }
+                MenuItem {
+                    text: "Add to queue"; icon: "queue";
+                    clicked => {
+                        AppState.queue-add(AppState.card-menu-video, false);
+                        AppState.card-menu-open = false;
+                    }
+                }
+                if !AppState.card-menu-twitch : MenuItem {
+                    text: "Save to Watch later"; icon: "clock";
+                    clicked => {
+                        AppState.save-video-to(AppState.card-menu-video.id, "WL");
+                        AppState.card-menu-open = false;
+                    }
+                }
+                if !AppState.card-menu-twitch && AppState.card-menu-video.channel-id != "" : MenuItem {
+                    text: "Open channel"; icon: "subscriptions";
+                    clicked => {
+                        AppState.open-channel(AppState.card-menu-video.channel-id, 0, 0, "");
+                        AppState.card-menu-open = false;
+                    }
+                }
+                MenuItem {
+                    text: "Copy link"; icon: "link";
+                    clicked => {
+                        AppState.copy-link(AppState.card-menu-twitch
+                            ? "https://www.twitch.tv/videos/" + AppState.card-menu-video.id
+                            : "https://www.youtube.com/watch?v=" + AppState.card-menu-video.id);
+                        AppState.card-menu-open = false;
+                    }
+                }
+                if !AppState.card-menu-twitch && AppState.card-menu-video.channel-id != "" : MenuItem {
+                    text: "Hide this channel"; icon: "close";
+                    clicked => {
+                        AppState.block-channel(AppState.card-menu-video.channel-id, AppState.card-menu-video.channel);
+                        AppState.card-menu-open = false;
+                    }
+                }
+            }
+        }
     }
-    Timer { interval: 3500ms; running: AppState.toast != ""; triggered => { AppState.toast = ""; } }
-    KeyBinding { keys: @keys(Slash); enabled: !AppState.player-open && !AppState.initializing && !AppState.setup-open; activated => { AppState.search-focus-serial += 1; } }
-    KeyBinding { keys: @keys(Escape); enabled: !AppState.initializing && !AppState.setup-open && (!AppState.player-open || AppState.sync-menu-open); activated => { AppState.sync-menu-open = false; AppState.account-menu-open = false; if !AppState.player-open { AppState.search-text = ""; app-keys.focus(); } } }
+    if AppState.toast != "" : Rectangle {
+        x: (parent.width - self.width) / 2; y: parent.height - 72px;
+        width: min(parent.width - 32px, toast-row.preferred-width); height: 42px;
+        background: Theme.strong; border-radius: 24px;
+        toast-row := HorizontalLayout {
+            padding-left: 18px; padding-right: AppState.toast-action-label != "" ? 10px : 18px; spacing: 10px; cross-axis-alignment: center;
+            toast-text := Text { text: AppState.toast; color: Theme.background; font-size: 13px; font-weight: 600; vertical-alignment: center; overflow: elide; }
+            if AppState.toast-action-label != "" : Rectangle {
+                width: undo-lbl.preferred-width + 16px; height: 28px; border-radius: 14px;
+                background: undo-touch.has-hover ? #00000033 : #0000001f;
+                accessible-role: button; accessible-label: AppState.toast-action-label;
+                accessible-action-default => { AppState.toast-action(); }
+                undo-lbl := Text { text: AppState.toast-action-label; color: Theme.background; font-size: 12.5px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                undo-touch := TouchArea { mouse-cursor: pointer; clicked => { AppState.toast-action(); } }
+            }
+        }
+    }
+    Timer { interval: 3500ms; running: AppState.toast != ""; triggered => { AppState.toast = ""; AppState.toast-action-label = ""; } }
+    KeyBinding { keys: @keys(Slash); enabled: !root.player-full && !AppState.initializing && !AppState.setup-open; activated => { AppState.search-focus-serial += 1; } }
+    KeyBinding { keys: @keys(Escape); enabled: !AppState.initializing && !AppState.setup-open && (!root.player-full || AppState.sync-menu-open || AppState.card-menu-open); activated => { AppState.sync-menu-open = false; AppState.account-menu-open = false; AppState.card-menu-open = false; if !root.player-full { AppState.search-text = ""; app-keys.focus(); } } }
     }
 }

@@ -6,7 +6,7 @@ use libmpv2::{
     events::{Event, PropertyData},
     mpv_end_file_reason,
 };
-use slint::ComponentHandle;
+use slint::{ComponentHandle, Model};
 use std::{
     sync::{
         Arc,
@@ -38,6 +38,9 @@ pub enum Command {
     Volume(u64, f32),
     Speed(u64, f32),
     Mute(u64, bool),
+    LoopFile(u64, bool),
+    AudioNormalize(u64, bool),
+    SetStatsEnabled(bool),
     /// Step one frame, backwards when true. The flag is cleared once the
     /// frame is shown, so a held key never queues a backlog of steps.
     FrameStep(u64, bool, Arc<AtomicBool>),
@@ -47,11 +50,57 @@ pub enum Command {
         index: i32,
     },
     Shutdown(Option<tokio::sync::oneshot::Sender<()>>),
+    /// A live engine setting from Settings → Video engine, such as `hwdec`.
+    SetProperty(String, String),
+    /// Which libmpv messages reach the app log: warn, error, info or debug.
+    SetLogLevel(&'static str),
+}
+
+/// mpv's numeric level of the most verbose message written to the app log.
+/// Lower is more severe: error 20, warn 30, info 40, debug 60.
+static LOG_LEVEL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(30);
+
+fn log_level_number(level: &str) -> u32 {
+    match level {
+        "error" => 20,
+        "info" => 40,
+        "debug" => 60,
+        _ => 30,
+    }
+}
+
+/// The level requested from libmpv. HTTP errors arrive as warnings, so
+/// never ask for less than that.
+fn requested_log_level() -> &'static std::ffi::CStr {
+    match LOG_LEVEL.load(Ordering::Relaxed) {
+        60.. => c"debug",
+        40.. => c"info",
+        _ => c"warn",
+    }
+}
+
+pub fn set_log_level(level: &str) {
+    LOG_LEVEL.store(log_level_number(level), Ordering::Relaxed);
+}
+
+/// Stream URLs carry signed session parameters, so they never reach the log.
+fn redact_urls(text: &str) -> String {
+    text.split_inclusive(char::is_whitespace)
+        .map(|word| {
+            let trimmed = word.trim_end();
+            if trimmed.contains("://") {
+                format!("<url>{}", &word[trimmed.len()..])
+            } else {
+                word.to_owned()
+            }
+        })
+        .collect()
 }
 
 #[derive(Debug, PartialEq)]
 pub(super) enum Update {
     Loaded,
+    Stats(String),
     Progress(bool),
     ProgressUnavailable(super::progress::Unavailable),
     Paused(bool),
@@ -162,8 +211,16 @@ pub(super) fn publish(
                 state.set_player_loading(false);
                 state.set_player_buffering(false);
             }
+            Update::Stats(text) if state.get_player_stats_enabled() => {
+                state.set_player_stats_text(text.into())
+            }
             Update::Paused(v) => state.set_player_paused(v),
-            Update::Position(v) if v.is_finite() => state.set_player_position(v.max(0.) as f32),
+            Update::Position(v) if v.is_finite() => {
+                state.set_player_position(v.max(0.) as f32);
+                if state.get_sponsorblock_enabled() {
+                    state.invoke_player_segment_tick();
+                }
+            }
             Update::Seeked(v) if v.is_finite() => {
                 state.set_player_position(v.max(0.) as f32);
                 super::media_keys::seeked(v);
@@ -172,16 +229,28 @@ pub(super) fn publish(
             Update::Quality(quality) => {
                 state.set_player_current_quality(quality.label(state.get_player_twitch()).into())
             }
-            Update::Duration(v) if v.is_finite() => state.set_player_duration(v.max(0.) as f32),
+            Update::Duration(v) if v.is_finite() => {
+                if super::resolve::twitch_live_login(&state.get_player_video_id()).is_some() {
+                    state.set_player_duration(0.);
+                } else {
+                    state.set_player_duration(v.max(0.) as f32);
+                }
+            }
             Update::Muted(v) => state.set_player_muted(v),
             Update::Volume(v) if v.is_finite() => state.set_player_volume(v as f32),
             Update::Buffering(v) => state.set_player_buffering(v),
             Update::Ended(v) => {
                 let was_ended = state.get_player_ended();
                 state.set_player_ended(v);
+                let queue_idx = state.get_queue_index();
+                let queue_has_next = queue_idx >= 0
+                    && (queue_idx as usize + 1) < state.get_queue_items().row_count();
+                let is_custom_queue = state.get_player_playlist_index() < 0 && queue_has_next;
                 if v && !was_ended
-                    && state.get_playback_autoplay()
-                    && state.get_player_playlist_index() >= 0
+                    && !state.get_player_loop()
+                    && (is_custom_queue
+                        || (state.get_playback_autoplay()
+                            && (state.get_player_playlist_index() >= 0 || queue_has_next)))
                 {
                     state.invoke_player_next();
                 }
@@ -214,6 +283,35 @@ pub(super) static IDLE: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 pub(super) static AUDIO_CHANNELS: std::sync::atomic::AtomicI64 =
     std::sync::atomic::AtomicI64::new(0);
 
+fn stats(engine: &Mpv) -> String {
+    let text = |key| {
+        engine
+            .get_property::<String>(key)
+            .unwrap_or_else(|_| "—".into())
+    };
+    let number = |key, scale: f64| {
+        engine
+            .get_property::<f64>(key)
+            .ok()
+            .filter(|v| v.is_finite())
+            .map(|v| format!("{:.1}", v / scale))
+            .unwrap_or_else(|| "—".into())
+    };
+    format!(
+        "{} × {}   {} fps\nVideo   {}   {} Mb/s\nHW dec  {}\nDrops   {}\nAudio   {}   {} kb/s\nCache   {} s",
+        text("video-params/w"),
+        text("video-params/h"),
+        number("estimated-vf-fps", 1.),
+        text("video-codec"),
+        number("video-bitrate", 1e6),
+        text("hwdec-current"),
+        text("frame-drop-count"),
+        text("audio-codec-name"),
+        number("audio-bitrate", 1000.),
+        number("demuxer-cache-duration", 1.)
+    )
+}
+
 fn stop(engine: &Mpv) -> libmpv2::Result<()> {
     engine.command("stop", &[])?;
     // stop can be acknowledged before unloading finishes. Do not subscribe a
@@ -234,7 +332,7 @@ fn observer(engine: &Mpv) -> libmpv2::Result<Mpv> {
     // A fresh client has no queued events from the previous file.
     let client = engine.create_client(None)?;
     unsafe {
-        libmpv2_sys::mpv_request_log_messages(client.ctx.as_ptr(), c"warn".as_ptr());
+        libmpv2_sys::mpv_request_log_messages(client.ctx.as_ptr(), requested_log_level().as_ptr());
     }
     for (index, name, format) in [
         (1, "pause", Format::Flag),
@@ -389,6 +487,8 @@ pub fn start(
         let mut pending_seek = None;
         let mut subtitle = None;
         let mut tracker: Option<super::progress::Tracker> = None;
+        let mut stats_enabled = false;
+        let mut stats_sampled = None;
         let mut sampled = Instant::now();
         let mut shutdown = None;
         loop {
@@ -400,9 +500,28 @@ pub fn start(
                     .map_err(|_| mpsc::RecvTimeoutError::Disconnected)
             };
             match command {
+                Ok(Command::SetStatsEnabled(enabled)) => {
+                    stats_enabled = enabled;
+                    stats_sampled = None;
+                }
                 Ok(Command::Shutdown(done)) => {
                     shutdown = done;
                     break;
+                }
+                Ok(Command::SetProperty(name, value)) => {
+                    // Rejected values keep mpv's previous setting.
+                    let _ = engine.set_property(name.as_str(), value.as_str());
+                }
+                Ok(Command::SetLogLevel(level)) => {
+                    set_log_level(level);
+                    if let Some((_, client, _)) = &events {
+                        unsafe {
+                            libmpv2_sys::mpv_request_log_messages(
+                                client.ctx.as_ptr(),
+                                requested_log_level().as_ptr(),
+                            );
+                        }
+                    }
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -419,10 +538,15 @@ pub fn start(
                         | Command::SeekAndPlay(e, _)
                         | Command::Volume(e, _)
                         | Command::Speed(e, _)
+                        | Command::LoopFile(e, _)
+                        | Command::AudioNormalize(e, _)
                         | Command::Mute(e, _)
                         | Command::FrameStep(e, _, _) => *e,
                         Command::Subtitle { epoch, .. } | Command::Tracking { epoch, .. } => *epoch,
-                        Command::Shutdown(_) => unreachable!(),
+                        Command::SetStatsEnabled(_)
+                        | Command::Shutdown(_)
+                        | Command::SetProperty(..)
+                        | Command::SetLogLevel(_) => unreachable!(),
                     };
                     if current.load(Ordering::Acquire) != epoch {
                         if let Some(pending) = step {
@@ -489,6 +613,12 @@ pub fn start(
                         }
                         Command::Volume(_, volume) => {
                             engine.set_property("volume", f64::from(volume))
+                        }
+                        Command::LoopFile(_, enabled) => {
+                            engine.set_property("loop-file", if enabled { "inf" } else { "no" })
+                        }
+                        Command::AudioNormalize(_, enabled) => {
+                            engine.set_property("af", if enabled { "lavfi=[loudnorm]" } else { "" })
                         }
                         Command::Speed(_, speed) => engine.set_property("speed", f64::from(speed)),
                         Command::Mute(_, muted) => engine.set_property("mute", muted),
@@ -557,7 +687,10 @@ pub fn start(
                             subtitle = Some((track, index));
                             Ok(())
                         }
-                        Command::Shutdown(_) => unreachable!(),
+                        Command::SetStatsEnabled(_)
+                        | Command::Shutdown(_)
+                        | Command::SetProperty(..)
+                        | Command::SetLogLevel(_) => unreachable!(),
                     };
                     if let Err(error) = result {
                         publish(&weak, current.clone(), epoch, Update::Error(error, None));
@@ -573,6 +706,18 @@ pub fn start(
             }
             let mut idle = false;
             if let Some((epoch, client, http_status)) = events.as_mut() {
+                if stats_enabled
+                    && loaded
+                    && stats_sampled.is_none_or(|t: Instant| t.elapsed() >= Duration::from_secs(1))
+                {
+                    publish(
+                        &weak,
+                        current.clone(),
+                        *epoch,
+                        Update::Stats(stats(&engine)),
+                    );
+                    stats_sampled = Some(Instant::now());
+                }
                 for _ in 0..64 {
                     let Some(event) = client.wait_event(0.) else {
                         break;
@@ -591,7 +736,15 @@ pub fn start(
                             );
                             None
                         }
-                        Ok(Event::LogMessage { text, .. }) => {
+                        Ok(Event::LogMessage {
+                            prefix,
+                            level,
+                            text,
+                            log_level,
+                        }) => {
+                            if log_level <= LOG_LEVEL.load(Ordering::Relaxed) {
+                                eprint!("mpv [{prefix}] {level}: {}", redact_urls(text));
+                            }
                             if let Some(status) = http_error_status(text) {
                                 *http_status = Some(status);
                             }
@@ -710,6 +863,19 @@ pub fn start(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn logged_mpv_messages_never_contain_links_and_levels_map() {
+        assert_eq!(
+            redact_urls("Opening https://rr1.googlevideo.com/videoplayback?sig=x failed\n"),
+            "Opening <url> failed\n"
+        );
+        assert_eq!(redact_urls("no links here"), "no links here");
+        assert_eq!(log_level_number("error"), 20);
+        assert_eq!(log_level_number("warn"), 30);
+        assert_eq!(log_level_number("debug"), 60);
+        assert_eq!(log_level_number("unknown"), 30);
+    }
 
     #[test]
     fn only_stream_failures_trigger_resolution_recovery() {

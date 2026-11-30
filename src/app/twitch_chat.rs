@@ -2,9 +2,12 @@
 use super::*;
 use crate::{
     ChatImage, ChatRow,
+    player::resolve::{twitch_id, twitch_live_login},
     twitch::{
         Client,
         chat::{Comment, WINDOW},
+        emotes::{self, EmoteSet},
+        live_chat::{self, LiveEvent, LiveMessage},
     },
 };
 use std::{
@@ -26,9 +29,23 @@ struct Reply {
     result: anyhow::Result<Vec<Comment>>,
     complete: bool,
 }
+
+struct EmoteReply {
+    epoch: u64,
+    emotes: EmoteSet,
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+enum ChatMode {
+    #[default]
+    None,
+    Vod(String),
+    Live(String),
+}
+
 #[derive(Default)]
 struct Timeline {
-    video: String,
+    mode: ChatMode,
     epoch: u64,
     first: u64,
     position: f64,
@@ -36,6 +53,12 @@ struct Timeline {
     windows: BTreeMap<u64, Vec<Comment>>,
     complete: HashSet<u64>,
     job: Option<tokio::task::JoinHandle<()>>,
+    live_rx: Option<mpsc::Receiver<LiveEvent>>,
+    emotes: Option<EmoteSet>,
+    emotes_job: Option<tokio::task::JoinHandle<()>>,
+    emotes_epoch: u64,
+    emotes_loaded: bool,
+    third_party_enabled: bool,
     shown: Vec<String>,
     retry: bool,
     older: bool,
@@ -45,12 +68,23 @@ impl Timeline {
         if let Some(job) = self.job.take() {
             job.abort();
         }
+        self.live_rx = None;
         self.epoch = self.epoch.wrapping_add(1);
+    }
+
+    fn cancel_emotes(&mut self) {
+        if let Some(job) = self.emotes_job.take() {
+            job.abort();
+        }
+        self.emotes = None;
+        self.emotes_loaded = false;
+        self.emotes_epoch = self.emotes_epoch.wrapping_add(1);
     }
 }
 impl Drop for Timeline {
     fn drop(&mut self) {
         self.cancel();
+        self.cancel_emotes();
     }
 }
 
@@ -63,6 +97,7 @@ pub(super) fn wire(app: &AppWindow, runtime: tokio::runtime::Handle) {
     let data = timeline.clone();
     state.on_chat_earlier(move || data.borrow_mut().older = true);
     let (send, receive) = mpsc::channel::<Reply>();
+    let (emote_send, emote_receive) = mpsc::channel::<EmoteReply>();
     let weak = app.as_weak();
     let timer = Rc::new(slint::Timer::default());
     let keep = timer.clone();
@@ -77,29 +112,47 @@ pub(super) fn wire(app: &AppWindow, runtime: tokio::runtime::Handle) {
             let ui = app.global::<AppState>();
             let mut data = timeline.borrow_mut();
             let active = ui.get_player_open() && ui.get_player_twitch();
-            let video = ui
-                .get_player_video_id()
-                .strip_prefix("twitch:")
-                .unwrap_or_default()
-                .to_owned();
-            if (active && data.video != video) || (!active && !data.video.is_empty()) {
+            let raw_id = ui.get_player_video_id();
+            let next_mode = if !active {
+                ChatMode::None
+            } else if let Some(login) = twitch_live_login(&raw_id) {
+                ChatMode::Live(login.to_owned())
+            } else if let Some(video) = twitch_id(&raw_id) {
+                ChatMode::Vod(video.to_owned())
+            } else {
+                ChatMode::None
+            };
+            let third_party = ui.get_twitch_third_party_emotes();
+            if data.third_party_enabled != third_party {
+                data.third_party_enabled = third_party;
+                if matches!(data.mode, ChatMode::Live(_)) {
+                    data.cancel();
+                } else if matches!(data.mode, ChatMode::Vod(_)) {
+                    data.cancel_emotes();
+                    data.shown.clear();
+                }
+            }
+            if data.mode != next_mode {
                 data.cancel();
-                data.video = if active { video } else { String::new() };
+                data.cancel_emotes();
+                data.mode = next_mode;
                 data.windows.clear();
                 data.complete.clear();
                 data.shown.clear();
                 data.position = -100.;
                 data.last_tick = None;
                 data.older = false;
+                ui.set_chat_live(matches!(data.mode, ChatMode::Live(_)));
                 ui.set_chat_rows(ModelRc::default());
                 ui.set_chat_error("".into());
                 ui.set_chat_busy(false);
                 ui.set_chat_follow(true);
-                if !active {
+                ui.set_chat_has_earlier(false);
+                if matches!(data.mode, ChatMode::None) {
                     ui.set_chat_open(false);
                 }
             }
-            if !active || !ui.get_chat_open() || ui.get_player_pip() {
+            if matches!(data.mode, ChatMode::None) || !ui.get_chat_open() || ui.get_player_pip() {
                 data.cancel();
                 ui.set_chat_busy(false);
                 return;
@@ -111,6 +164,82 @@ pub(super) fn wire(app: &AppWindow, runtime: tokio::runtime::Handle) {
                     return;
                 }
             };
+            if let ChatMode::Live(login) = data.mode.clone() {
+                if data.retry {
+                    data.retry = false;
+                    data.cancel();
+                    ui.set_chat_error("".into());
+                }
+                if data.job.is_none() && ui.get_chat_error().is_empty() {
+                    let (live_tx, live_rx) = mpsc::channel();
+                    data.live_rx = Some(live_rx);
+                    data.job =
+                        Some(runtime.spawn(live_chat::run(client, login, third_party, live_tx)));
+                    ui.set_chat_busy(true);
+                }
+                let events: Vec<LiveEvent> = data
+                    .live_rx
+                    .as_ref()
+                    .map(|rx| rx.try_iter().collect())
+                    .unwrap_or_default();
+                for event in events {
+                    match event {
+                        LiveEvent::Connected => {
+                            ui.set_chat_busy(false);
+                            ui.set_chat_error("".into());
+                        }
+                        LiveEvent::Error(e) => {
+                            ui.set_chat_error(e.into());
+                            ui.set_chat_busy(false);
+                        }
+                        LiveEvent::Message(msg) => {
+                            let chat_row = live_row(&msg);
+                            if let Some(model) = ui
+                                .get_chat_rows()
+                                .as_any()
+                                .downcast_ref::<VecModel<ChatRow>>()
+                            {
+                                model.push(chat_row);
+                                while model.row_count() > MAX_ROWS {
+                                    model.remove(0);
+                                }
+                            } else {
+                                ui.set_chat_rows(ModelRc::new(VecModel::from(vec![chat_row])));
+                            }
+                        }
+                    }
+                }
+                ui.set_chat_has_earlier(false);
+                return;
+            }
+            let ChatMode::Vod(video) = data.mode.clone() else {
+                return;
+            };
+            for reply in emote_receive.try_iter() {
+                if reply.epoch == data.emotes_epoch {
+                    data.emotes_job = None;
+                    data.emotes = Some(reply.emotes);
+                    data.shown.clear();
+                }
+            }
+            if third_party && !data.emotes_loaded && data.emotes_job.is_none() {
+                data.emotes_loaded = true;
+                let (client, video, epoch, tx) = (
+                    client.clone(),
+                    video.clone(),
+                    data.emotes_epoch,
+                    emote_send.clone(),
+                );
+                data.emotes_job = Some(runtime.spawn(async move {
+                    let owner_id =
+                        tokio::time::timeout(Duration::from_secs(5), client.video_owner_id(&video))
+                            .await
+                            .ok()
+                            .and_then(Result::ok);
+                    let emotes = emotes::fetch_channel_emotes(owner_id.as_deref()).await;
+                    let _ = tx.send(EmoteReply { epoch, emotes });
+                }));
+            }
             let now = Instant::now();
             let elapsed = data.last_tick.map(|t| now.saturating_duration_since(t));
             let position = f64::from(ui.get_player_position()).max(0.);
@@ -182,6 +311,7 @@ pub(super) fn wire(app: &AppWindow, runtime: tokio::runtime::Handle) {
             if follow && comments.len() > MAX_ROWS {
                 comments.drain(..comments.len() - MAX_ROWS);
             }
+            let emotes_ref = data.emotes.as_ref();
             match diff_rows(&comments, &data.shown) {
                 RowDiff::Unchanged => {}
                 RowDiff::Patch {
@@ -200,10 +330,10 @@ pub(super) fn wire(app: &AppWindow, runtime: tokio::runtime::Handle) {
                         // Single-row notifications keep Slint's anchor intact even
                         // when the prefix is larger than the visible row offset.
                         for comment in comments[..prepend].iter().rev() {
-                            model.insert(0, row(comment));
+                            model.insert(0, row(comment, emotes_ref));
                         }
                         for comment in &comments[append_from..] {
-                            model.push(row(comment));
+                            model.push(row(comment, emotes_ref));
                         }
                         if drop_front > 0 {
                             data.shown.drain(..drop_front);
@@ -215,13 +345,13 @@ pub(super) fn wire(app: &AppWindow, runtime: tokio::runtime::Handle) {
                         data.shown
                             .extend(comments[append_from..].iter().map(|c| c.id.clone()));
                     } else {
-                        let rows: Vec<_> = comments.iter().map(|c| row(c)).collect();
+                        let rows: Vec<_> = comments.iter().map(|c| row(c, emotes_ref)).collect();
                         ui.set_chat_rows(ModelRc::new(VecModel::from(rows)));
                         data.shown = comments.iter().map(|c| c.id.clone()).collect();
                     }
                 }
                 RowDiff::Replace => {
-                    let rows: Vec<_> = comments.iter().map(|c| row(c)).collect();
+                    let rows: Vec<_> = comments.iter().map(|c| row(c, emotes_ref)).collect();
                     ui.set_chat_rows(ModelRc::new(VecModel::from(rows)));
                     data.shown = comments.iter().map(|c| c.id.clone()).collect();
                 }
@@ -234,7 +364,7 @@ pub(super) fn wire(app: &AppWindow, runtime: tokio::runtime::Handle) {
                 && ui.get_chat_error().is_empty()
                 && let Some(start) = missing
             {
-                let (video, epoch, send) = (data.video.clone(), data.epoch, send.clone());
+                let (epoch, send) = (data.epoch, send.clone());
                 data.job = Some(runtime.spawn(async move {
                     let result = client
                         .chat_window(&video, start, |rows| {
@@ -346,14 +476,69 @@ fn visible(windows: &BTreeMap<u64, Vec<Comment>>, first: u64, position: f64) -> 
         .collect()
 }
 
-fn row(comment: &Comment) -> ChatRow {
+fn parse_color(hex: Option<&str>) -> slint::Color {
+    hex.and_then(|s| u32::from_str_radix(s.strip_prefix('#')?, 16).ok())
+        .map(|v| {
+            slint::Color::from_rgb_u8(
+                ((v >> 16) as u8).max(80),
+                ((v >> 8) as u8).max(80),
+                (v as u8).max(80),
+            )
+        })
+        .unwrap_or(slint::Color::from_rgb_u8(191, 148, 255))
+}
+
+fn live_row(msg: &LiveMessage) -> ChatRow {
+    let text = if msg.is_action {
+        format!("* {}", msg.text)
+    } else {
+        msg.text.clone()
+    };
+    ChatRow {
+        id: msg.id.as_str().into(),
+        author: msg.author.as_str().into(),
+        color: parse_color(msg.color.as_deref()),
+        time: msg.time.as_str().into(),
+        text: text.into(),
+        badge_images: ModelRc::new(VecModel::from(
+            msg.badges
+                .iter()
+                .filter(|b| !b.image_url.is_empty())
+                .map(|b| ChatImage {
+                    label: b.set_id.as_str().into(),
+                    url: b.image_url.as_str().into(),
+                })
+                .collect::<Vec<_>>(),
+        )),
+        badges: msg
+            .badges
+            .iter()
+            .filter(|b| b.image_url.is_empty())
+            .map(|b| b.set_id.as_str())
+            .collect::<Vec<_>>()
+            .join(" · ")
+            .into(),
+        emotes: ModelRc::new(VecModel::from(
+            msg.emotes
+                .iter()
+                .map(|e| ChatImage {
+                    label: e.label.as_str().into(),
+                    url: e.url.as_str().into(),
+                })
+                .collect::<Vec<_>>(),
+        )),
+    }
+}
+
+fn row(comment: &Comment, third_party: Option<&EmoteSet>) -> ChatRow {
     let author = comment
         .commenter
         .as_ref()
         .map(|c| c.display_name.as_str())
         .unwrap_or("Unknown user");
     let seconds = comment.content_offset_seconds.max(0.) as u64;
-    let images: Vec<_> = comment
+    let mut native_labels = HashSet::new();
+    let mut images: Vec<_> = comment
         .message
         .fragments
         .iter()
@@ -366,8 +551,10 @@ fn row(comment: &Comment) -> ChatRow {
             {
                 return None;
             }
+            let label = f.text.as_deref().unwrap_or("Emote");
+            native_labels.insert(label.to_owned());
             Some(ChatImage {
-                label: f.text.as_deref().unwrap_or("Emote").into(),
+                label: label.into(),
                 url: format!(
                     "https://static-cdn.jtvnw.net/emoticons/v2/{}/static/dark/2.0",
                     emote.id
@@ -376,19 +563,21 @@ fn row(comment: &Comment) -> ChatRow {
             })
         })
         .collect();
-    let color = comment
+    let text: String = comment
         .message
-        .user_color
-        .as_deref()
-        .and_then(|s| u32::from_str_radix(s.strip_prefix('#')?, 16).ok())
-        .map(|v| {
-            slint::Color::from_rgb_u8(
-                ((v >> 16) as u8).max(80),
-                ((v >> 8) as u8).max(80),
-                (v as u8).max(80),
-            )
-        })
-        .unwrap_or(slint::Color::from_rgb_u8(191, 148, 255));
+        .fragments
+        .iter()
+        .filter_map(|f| f.text.as_deref())
+        .collect();
+    if let Some(set) = third_party {
+        for (label, url) in set.scan_text(&text, &native_labels) {
+            images.push(ChatImage {
+                label: label.into(),
+                url: url.into(),
+            });
+        }
+    }
+    let color = parse_color(comment.message.user_color.as_deref());
     ChatRow {
         id: comment.id.as_str().into(),
         author: author.into(),
@@ -400,13 +589,7 @@ fn row(comment: &Comment) -> ChatRow {
             seconds % 60
         )
         .into(),
-        text: comment
-            .message
-            .fragments
-            .iter()
-            .filter_map(|f| f.text.as_deref())
-            .collect::<String>()
-            .into(),
+        text: text.into(),
         badge_images: ModelRc::new(VecModel::from(
             comment
                 .message

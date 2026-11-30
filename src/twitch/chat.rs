@@ -93,7 +93,99 @@ fn parse(data: Value) -> Result<Page> {
     serde_json::from_value(data["video"]["comments"].clone()).context("Could not read Twitch chat.")
 }
 
+fn collect_badges(lists: &[&Value]) -> BTreeMap<String, String> {
+    let mut badges = BTreeMap::new();
+    for list in lists {
+        if let Some(list) = list.as_array() {
+            for badge in list {
+                if let (Some(set), Some(version), Some(url)) = (
+                    badge["setID"].as_str(),
+                    badge["version"].as_str(),
+                    badge["imageURL"].as_str(),
+                ) {
+                    badges.insert(format!("{set}:{version}"), url.to_owned());
+                }
+            }
+        }
+    }
+    badges
+}
+
 impl Client {
+    /// Fetches global and channel badges for a live channel login.
+    pub async fn channel_badges(&self, login: &str) -> Result<BTreeMap<String, String>> {
+        let key = login.to_lowercase();
+        if key.is_empty()
+            || key.len() > 25
+            || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            bail!("Invalid Twitch channel login.");
+        }
+        let cache = crate::cache::Cache::new("twitch-chat");
+        if let Some(cache) = &cache
+            && let Some(badges) = cache.get("channel-badges-v1", &key).await
+        {
+            return Ok(badges);
+        }
+        let fields = "setID version imageURL(size:DOUBLE)";
+        let query = format!(
+            "query{{badges{{{fields}}} user(login:\"{key}\"){{broadcastBadges{{{fields}}}}}}}"
+        );
+        let response = self
+            .http
+            .post(GQL_URL)
+            .header("Client-Id", CLIENT_ID)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(json!({"query": query}).to_string())
+            .send()
+            .await?
+            .error_for_status()?;
+        let bytes = crate::github::read_limited(response, RESPONSE_LIMIT).await?;
+        let data = read_reply(serde_json::from_slice(&bytes)?)?.context("Badges unavailable")?;
+        let badges = collect_badges(&[&data["badges"], &data["user"]["broadcastBadges"]]);
+        if let Some(cache) = cache
+            && !badges.is_empty()
+        {
+            cache.put("channel-badges-v1", &key, &badges, crate::cache::DAY);
+        }
+        Ok(badges)
+    }
+
+    /// Resolves the numeric Twitch user ID of a VOD's owner for third-party emotes.
+    pub async fn video_owner_id(&self, video: &str) -> Result<String> {
+        if video.is_empty() || !video.bytes().all(|b| b.is_ascii_digit()) {
+            bail!("Invalid Twitch video ID.");
+        }
+        let cache = crate::cache::Cache::new("twitch-chat");
+        if let Some(cache) = &cache
+            && let Some(id) = cache.get::<String>("video-owner-v1", video).await
+            && !id.is_empty()
+        {
+            return Ok(id);
+        }
+        let query = format!("query{{video(id:\"{video}\"){{owner{{id}}}}}}");
+        let response = self
+            .http
+            .post(GQL_URL)
+            .header("Client-Id", CLIENT_ID)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(json!({"query": query}).to_string())
+            .send()
+            .await?
+            .error_for_status()?;
+        let bytes = crate::github::read_limited(response, RESPONSE_LIMIT).await?;
+        let data = read_reply(serde_json::from_slice(&bytes)?)?.context("Owner unavailable")?;
+        let id = data["video"]["owner"]["id"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            .context("Video owner ID missing")?
+            .to_owned();
+        if let Some(cache) = cache {
+            cache.put("video-owner-v1", video, &id, crate::cache::DAY);
+        }
+        Ok(id)
+    }
+
     async fn chat_badges(&self, video: &str) -> Result<BTreeMap<String, String>> {
         let cache = crate::cache::Cache::new("twitch-chat");
         if let Some(cache) = &cache
@@ -116,20 +208,7 @@ impl Client {
             .error_for_status()?;
         let bytes = crate::github::read_limited(response, RESPONSE_LIMIT).await?;
         let data = read_reply(serde_json::from_slice(&bytes)?)?.context("Badges unavailable")?;
-        let mut badges = BTreeMap::new();
-        for list in [&data["badges"], &data["video"]["owner"]["broadcastBadges"]] {
-            if let Some(list) = list.as_array() {
-                for badge in list {
-                    if let (Some(set), Some(version), Some(url)) = (
-                        badge["setID"].as_str(),
-                        badge["version"].as_str(),
-                        badge["imageURL"].as_str(),
-                    ) {
-                        badges.insert(format!("{set}:{version}"), url.to_owned());
-                    }
-                }
-            }
-        }
+        let badges = collect_badges(&[&data["badges"], &data["video"]["owner"]["broadcastBadges"]]);
         if let Some(cache) = cache
             && !badges.is_empty()
         {

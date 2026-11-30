@@ -66,8 +66,32 @@ pub fn twitch_id(id: &str) -> Option<&str> {
         .filter(|video| !video.is_empty() && video.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// Twitch live streams play under an ID like `twitch-live:shroud`.
+pub fn twitch_live_login(id: &str) -> Option<&str> {
+    id.strip_prefix("twitch-live:").filter(|login| {
+        (1..=25).contains(&login.len())
+            && login
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    })
+}
+
+/// Twitch clips play under an ID like `twitch-clip:SomeClipSlug-abc123`.
+pub fn twitch_clip_slug(id: &str) -> Option<&str> {
+    id.strip_prefix("twitch-clip:").filter(|slug| {
+        (1..=128).contains(&slug.len())
+            && slug
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    })
+}
+
+pub fn is_twitch(id: &str) -> bool {
+    twitch_id(id).is_some() || twitch_live_login(id).is_some() || twitch_clip_slug(id).is_some()
+}
+
 pub fn playable_id(id: &str) -> bool {
-    valid_id(id) || twitch_id(id).is_some()
+    valid_id(id) || is_twitch(id)
 }
 
 /// A normal lookup never probes media. Recovery is bounded to public URLs,
@@ -142,8 +166,7 @@ async fn catalogue_with(
     mode: Mode,
     timeout: Duration,
 ) -> Result<super::quality::Catalogue> {
-    let signed_in =
-        twitch_id(id).is_none() && mode != Mode::Public && !session_config(cookies)?.is_empty();
+    let signed_in = !is_twitch(id) && mode != Mode::Public && !session_config(cookies)?.is_empty();
     tokio::time::timeout(timeout, async {
         let attempt = async |cookies: &str, timeout| {
             let output = extract(
@@ -155,7 +178,7 @@ async fn catalogue_with(
                 &StreamSelection::default(),
             )
             .await?;
-            if twitch_id(id).is_some() {
+            if is_twitch(id) {
                 super::quality::parse_twitch(&output)
             } else {
                 super::quality::parse(&output)
@@ -187,8 +210,7 @@ async fn resolve_with(
     if !playable_id(id) {
         bail!("This video has an invalid ID.");
     }
-    let signed_in =
-        twitch_id(id).is_none() && mode != Mode::Public && !session_config(cookies)?.is_empty();
+    let signed_in = !is_twitch(id) && mode != Mode::Public && !session_config(cookies)?.is_empty();
     let check = mode == Mode::Verified;
     // Signed-in first. Public is a fallback, never an unconditional second
     // extraction. Both attempts share a deadline; cancellation kills the child.
@@ -290,7 +312,7 @@ async fn run(
     let output = extract(executable, id, cookies, check, timeout, selection).await?;
     let mut media = parse_media(&output)?;
     // A malformed catalogue must not prevent an otherwise playable video.
-    let catalogue = if twitch_id(id).is_some() {
+    let catalogue = if is_twitch(id) {
         media.referer = TWITCH_REFERER.into();
         super::quality::parse_twitch(&output)
     } else {
@@ -308,17 +330,29 @@ async fn extract(
     timeout: Duration,
     selection: &StreamSelection,
 ) -> Result<Zeroizing<Vec<u8>>> {
-    let (url, config) = match twitch_id(id) {
+    let (url, config) = if let Some(video) = twitch_id(id) {
         // YouTube cookies must never reach another site.
-        Some(video) => (
+        (
             format!("https://www.twitch.tv/videos/{video}"),
             Zeroizing::new(String::new()),
-        ),
-        None if valid_id(id) => (
+        )
+    } else if let Some(login) = twitch_live_login(id) {
+        (
+            format!("https://www.twitch.tv/{login}"),
+            Zeroizing::new(String::new()),
+        )
+    } else if let Some(slug) = twitch_clip_slug(id) {
+        (
+            format!("https://clips.twitch.tv/{slug}"),
+            Zeroizing::new(String::new()),
+        )
+    } else if valid_id(id) {
+        (
             format!("https://www.youtube.com/watch?v={id}"),
             session_config(cookies)?,
-        ),
-        None => bail!("This video has an invalid ID."),
+        )
+    } else {
+        bail!("This video has an invalid ID.");
     };
     let mut command = Command::new(executable);
     #[cfg(target_os = "macos")]
@@ -490,6 +524,21 @@ mod tests {
         assert!(playable_id("twitch:1"));
         assert!(playable_id("abcdefghijk"));
         assert!(!playable_id("twitch:x"));
+        assert_eq!(twitch_live_login("twitch-live:shroud_1"), Some("shroud_1"));
+        assert_eq!(twitch_live_login("twitch-live:"), None);
+        assert_eq!(twitch_live_login("twitch-live:bad-login"), None);
+        assert_eq!(
+            twitch_live_login("twitch-live:abcdefghijklmnopqrstuvwxyz"),
+            None
+        );
+        assert!(playable_id("twitch-live:shroud"));
+        assert_eq!(
+            twitch_clip_slug("twitch-clip:AmazingClip-abc_123"),
+            Some("AmazingClip-abc_123")
+        );
+        assert_eq!(twitch_clip_slug("twitch-clip:"), None);
+        assert_eq!(twitch_clip_slug("twitch-clip:bad slug"), None);
+        assert!(playable_id("twitch-clip:AmazingClip-abc_123"));
     }
 
     #[test]

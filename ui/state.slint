@@ -9,6 +9,8 @@ export struct VideoData {
 }
 export struct FeedSection { label: string, detail: string, start: int, count: int, header-index: int, collapsed: bool, shorts: bool, indices: [int] }
 export struct CommentData { id: string, author: string, author-id: string, initials: string, avatar: string, text: string, metadata: string, likes: string, replies: int, token: string, indent: int, expanded: bool, liked: bool, can-like: bool }
+export struct ChapterData { title: string, start: float, end: float, label: string }
+export struct TimelineSegment { start: float, end: float, color: color, label: string }
 export struct Breadcrumb { id: string, title: string, position: float, playlist-index: int }
 export struct LinkData { title: string, url: string }
 // Videos also carry their channel, "268 views · 1 day ago", game and kind
@@ -17,13 +19,15 @@ export struct LinkData { title: string, url: string }
 export struct TwitchResult { id: string, title: string, subtitle: string, metadata: string, duration: string, picture: string, initials: string, tone: color, channel: string, stats: string, game: string, kind: string, avatar: string }
 export struct TwitchRecent { query: string }
 // `status` reads "2 new videos" or "Up to date", and `fresh` is set when there are new ones.
-export struct TwitchFollow { login: string, name: string, picture: string, initials: string, tone: color, status: string, fresh: bool }
+export struct TwitchFollow { login: string, name: string, picture: string, initials: string, tone: color, status: string, fresh: bool, live: bool, live-title: string, live-game: string, viewers: string }
 
 export struct ChatImage { label: string, url: string }
 export struct ChatRow { id: string, author: string, color: color, time: string, text: string, badges: string, badge-images: [ChatImage], emotes: [ChatImage] }
+export struct BlockedChannelData { id: string, name: string }
 
 export global AppState {
     in-out property <bool> chat-open: false;
+    in-out property <bool> chat-live: false;
     in-out property <bool> chat-floating: false;
     // Position is relative to the player; size is in logical pixels.
     in-out property <float> chat-overlay-x: 0.02;
@@ -141,8 +145,10 @@ export global AppState {
     in-out property <int> scroll-reset: 0;
     in-out property <bool> settings-open: false;
     in-out property <bool> twitch-enabled: false;
+    in-out property <bool> twitch-third-party-emotes: true;
     in-out property <bool> twitch-open: false;
     callback set-twitch-enabled(bool);
+    callback set-twitch-third-party-emotes(bool);
     in-out property <string> twitch-search-text;
     // Bookmarks and watch progress are kept on this computer. The epoch
     // changes whenever either does, or a follow, so rows refresh.
@@ -160,6 +166,13 @@ export global AppState {
     in-out property <[TwitchFollow]> twitch-following-list;
     in-out property <int> twitch-following-total: 0;
     in-out property <bool> twitch-following-all: false;
+    in-out property <[TwitchResult]> twitch-following-feed;
+    in-out property <int> twitch-following-feed-total: 0;
+    in-out property <bool> twitch-following-feed-all: false;
+    callback twitch-following-feed-toggle();
+    in-out property <[TwitchResult]> twitch-watched;
+    in-out property <string> twitch-watched-filter;
+    callback twitch-watched-filter-changed();
     in-out property <[TwitchResult]> twitch-bookmarks;
     callback twitch-landing-refresh();
     callback twitch-recent-refresh();
@@ -195,8 +208,12 @@ export global AppState {
     callback twitch-sort-changed();
     callback twitch-play(string, string, string);
     in-out property <bool> player-twitch: false;
-    // The user page. Its tab follows Past broadcasts, Highlights, Uploads.
+    // The user page. Its tab follows Past broadcasts, Highlights, Uploads, Clips.
     in-out property <bool> twitch-user-following: false;
+    in-out property <bool> twitch-user-live: false;
+    in-out property <string> twitch-user-live-title;
+    in-out property <string> twitch-user-live-game;
+    in-out property <string> twitch-user-live-viewers;
     in-out property <bool> twitch-user-open: false;
     in-out property <string> twitch-user-login;
     in-out property <string> twitch-user-name;
@@ -231,8 +248,49 @@ export global AppState {
     in-out property <int> playback-twitch-preview-quality: 0;
     callback playback-previews-changed();
     in-out property <string> playback-settings-error;
-    // Fields 0–6 follow the rows in Settings → Playback.
+    // What the media keys' Next and Previous do: 0 seeks 10 seconds, 1 changes
+    // video and 2 changes chapter. Playback setting field 10.
+    in-out property <int> playback-media-key-next: 0;
+    // Fields 0–6 follow the rows in Settings → Playback, then 7–9 previews
+    // and 10 the media keys.
     callback playback-setting-changed(int, int);
+    // Settings → Video engine. Indices follow each row's options. Fields for
+    // engine-setting-changed: 0 hwdec, 1 buffer, 2 load mpv.conf, 3 log level.
+    in-out property <int> engine-hwdec: 0;
+    in-out property <int> engine-buffer: 0;
+    in-out property <bool> engine-load-conf: false;
+    in-out property <string> engine-extra-options;
+    in-out property <int> engine-log-level: 0;
+    // Set once mpv.conf or the extra options change; they apply on restart.
+    in-out property <bool> engine-restart-needed: false;
+    callback engine-setting-changed(int, int);
+    callback engine-extra-options-changed(string);
+    // Settings → Interface. Fields for interface-setting-changed: 0 scale,
+    // 1 hide controls after, 2 appearance, 3 accent color.
+    in-out property <int> interface-scale: 0;
+    // The scale the app started with, so a change can ask for a restart.
+    in-out property <int> interface-scale-startup: 0;
+    in-out property <int> interface-controls-hide: 0;
+    // Milliseconds before the player hides its controls, or 0 for never.
+    in-out property <int> controls-hide-ms: 3000;
+    // 0 Dark, 1 Light, 2 System, and an index into the accent presets.
+    in-out property <int> theme-mode: 0;
+    in-out property <int> accent-index: 0;
+    callback interface-setting-changed(int, int);
+    // Settings → Watch status. Fields for watch-setting-changed: 0 threshold,
+    // 1 sync progress, 2 hide watched.
+    in-out property <int> watch-threshold: 0;
+    in-out property <bool> sync-progress: true;
+    in-out property <bool> hide-watched: false;
+    callback watch-setting-changed(int, int);
+    // Settings → Feed and Account.
+    in-out property <bool> hide-live: false;
+    callback hide-live-changed(bool);
+    in-out property <bool> refresh-on-launch: true;
+    callback refresh-on-launch-changed(bool);
+    // Settings → Storage.
+    callback clear-thumbnail-cache();
+    callback clear-watch-progress();
     callback open-data-folder();
     // Enabled only by the macOS tool manager (or standalone mock previews).
     in-out property <bool> managed-tools: false;
@@ -306,6 +364,33 @@ export global AppState {
     in-out property <string> reply-id;
     in-out property <string> comment-draft;
     in-out property <int> player-detail-tab: 0;
+    in-out property <[ChapterData]> player-chapters;
+    in-out property <[TimelineSegment]> player-segments;
+    in-out property <string> player-skip-label;
+    in-out property <string> player-undo-label;
+    in-out property <int> player-undo-serial;
+    in-out property <bool> sponsorblock-enabled;
+    in-out property <[int]> sponsorblock-actions: [3,2,2,2,2,0,0,0];
+    callback sponsorblock-change(int, int);
+    callback player-segment-tick();
+    callback player-segment-skip(bool);
+    pure callback chapter-at(float) -> string;
+    callback player-chapter-step(int);
+    callback player-prev();
+    in-out property <bool> player-loop;
+    in-out property <bool> player-normalize;
+    in-out property <bool> player-volume-boost;
+    in-out property <bool> player-stats-enabled;
+    in-out property <string> player-stats-text;
+    callback player-set-loop(bool);
+    callback player-set-normalize(bool);
+    callback player-set-stats(bool);
+    in-out property <string> player-osd;
+    in-out property <int> player-osd-serial;
+    public function player-feedback(message: string) {
+        player-osd = message;
+        player-osd-serial += 1;
+    }
     in-out property <float> player-speed: 1;
     in-out property <float> player-buffered;
     in-out property <bool> player-muted: false;
@@ -388,4 +473,64 @@ export global AppState {
     callback open-playlists();
     callback open-playlist(string);
     callback reload(bool);
+
+    // Custom playback queue & card context menu.
+    in-out property <[VideoData]> queue-items;
+    in-out property <int> queue-index: -1;
+    in-out property <bool> queue-panel-open: false;
+    callback queue-add(VideoData, bool);
+    callback queue-play(int);
+    callback queue-remove(int);
+    callback queue-reorder(int, int);
+    callback queue-clear();
+
+    in-out property <bool> card-menu-open: false;
+    in-out property <VideoData> card-menu-video;
+    in-out property <float> card-menu-x;
+    in-out property <float> card-menu-y;
+    in-out property <bool> card-menu-twitch: false;
+    callback open-card-menu(VideoData, float, float);
+
+    // Mini-player dock.
+    in-out property <bool> player-minimized: false;
+    callback player-minimize();
+    callback player-expand();
+
+    // YouTube search filters & recent/suggested queries.
+    in-out property <int> search-sort: 0;
+    in-out property <int> search-date: 0;
+    in-out property <int> search-duration: 0;
+    in-out property <int> search-type: 0;
+    callback search-filters-changed();
+    callback search-filters-reset();
+    in-out property <[string]> search-recent-items;
+    in-out property <[string]> search-suggestion-items;
+    callback search-input-changed(string);
+    callback search-recent-remove(string);
+    callback search-recent-clear();
+
+    // Full playlist management.
+    in-out property <bool> save-wl-contains: false;
+    in-out property <bool> save-menu-loading: false;
+    callback open-save-menu();
+    callback toggle-save-video(string, bool);
+    callback save-video-to(string, string);
+    callback create-playlist(string, int, string);
+    callback rename-playlist(string, string);
+    callback delete-playlist(string);
+
+    // Local/remote history search & channel/keyword blocklist.
+    in-out property <string> history-filter;
+    in-out property <string> history-remote-query;
+    callback history-filter-changed(string);
+    callback history-search-submit(string);
+    callback history-search-clear();
+    in-out property <[BlockedChannelData]> blocked-channels;
+    in-out property <[string]> blocked-keywords;
+    callback block-channel(string, string);
+    callback unblock-channel(string);
+    callback add-blocked-keyword(string);
+    callback remove-blocked-keyword(string);
+    in-out property <string> toast-action-label;
+    callback toast-action();
 }

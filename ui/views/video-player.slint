@@ -8,6 +8,7 @@ import { Scrubber } from "../components/scrubber.slint";
 import { SeekPreview } from "../components/seek-preview.slint";
 import { TwitchChatOverlay } from "../components/twitch-chat-overlay.slint";
 import { TwitchChat } from "../components/twitch-chat.slint";
+import { QueuePanel } from "../components/queue-panel.slint";
 import { VideoDetails } from "video-details.slint";
 
 // Round translucent button floating over the video.
@@ -76,13 +77,47 @@ export component VideoPlayer inherits Rectangle {
     private property <float> seek-position;
     private property <bool> controls-visible: true;
     private property <int> menu: 0;
+    in-out property <bool> shortcuts-open;
+    pure callback chapter-title(float) -> string;
+    chapter-title(pos) => { return AppState.chapter-at(pos); }
+    private property <bool> shortcuts-active: keys.has-focus && !root.shortcuts-open && !AppState.sync-menu-open;
+    private property <float> volume-limit: AppState.player-volume-boost ? 150 : 100;
+    private property <int> osd-serial: AppState.player-osd-serial;
+    private property <int> undo-serial: AppState.player-undo-serial;
+    changed osd-serial => { osd-timer.restart(); }
+    changed undo-serial => { undo-timer.restart(); }
+    function jump(seconds: float) {
+        let target = max(0, AppState.player-position + seconds);
+        root.seek(AppState.player-duration > 0 ? min(AppState.player-duration, target) : target);
+        AppState.player-feedback((seconds > 0 ? "+" : "") + seconds + "s");
+        root.show-controls();
+    }
+    function adjust-volume(delta: float) {
+        let volume = max(0, min(root.volume-limit, AppState.player-volume + delta));
+        root.volume-changed(volume);
+        AppState.player-feedback("Volume " + round(volume) + "%");
+    }
+    function toggle-loop() {
+        let enabled = !AppState.player-loop;
+        AppState.player-set-loop(enabled);
+        AppState.player-feedback(enabled ? "Loop on" : "Loop off");
+    }
+    function step-speed(up: bool) {
+        let current = AppState.player-speed;
+        let step = up ? (current >= 2 ? 0.5 : 0.25) : (current > 2 ? 0.5 : 0.25);
+        let speed = max(0.25, min(3, up ? (floor(current / step) + 1) * step : (ceil(current / step) - 1) * step));
+        AppState.player-set-speed(speed);
+        AppState.player-feedback(speed + "×");
+    }
     // Held "," / "." key: -1 steps back, 1 steps forward. Repeats start after a short hold.
     private property <int> frame-dir: 0;
     private property <bool> frame-held: false;
     private property <bool> playable: !AppState.player-loading && AppState.player-error == "";
     private property <bool> chat-visible: AppState.player-twitch && AppState.chat-open && !AppState.player-pip;
-    private property <length> chat-width: root.chat-visible && !AppState.chat-floating ? min(340px, root.width * 0.45) : 0px;
-    private property <bool> narrow: root.width - root.chat-width < 700px;
+    private property <bool> queue-visible: AppState.queue-panel-open && !AppState.player-pip && !AppState.player-fullscreen;
+    private property <length> side-width: root.queue-visible ? min(340px, root.width * 0.45) : root.chat-visible && !AppState.chat-floating ? min(340px, root.width * 0.45) : 0px;
+    private property <int> queue-upcoming: AppState.queue-index >= 0 ? max(0, AppState.queue-items.length - AppState.queue-index - 1) : AppState.queue-items.length;
+    private property <bool> narrow: root.width - root.side-width < 700px;
     private property <bool> chrome: !AppState.player-fullscreen && !AppState.player-pip;
     // Keep the current video plus the one before it visible; earlier crumbs collapse into "…".
     private property <int> hidden-crumbs: max(0, AppState.breadcrumbs.length - (root.narrow ? 1 : 2));
@@ -93,7 +128,8 @@ export component VideoPlayer inherits Rectangle {
         let total = floor(max(0, seconds));
         return total >= 3600 ? floor(total / 3600) + ":" + root.pad(mod(floor(total / 60), 60)) + ":" + root.pad(mod(total, 60)) : floor(total / 60) + ":" + root.pad(mod(total, 60));
     }
-    function show-controls() { root.controls-visible = true; hide-controls.restart(); }
+    // Settings → Interface → Hide player controls after. 0 never hides them.
+    function show-controls() { root.controls-visible = true; if AppState.controls-hide-ms > 0 { hide-controls.restart(); } }
     function subtitles() {
         root.show-controls();
         if AppState.player-subtitle-index > 0 && !AppState.player-subtitles-loading {
@@ -121,10 +157,11 @@ export component VideoPlayer inherits Rectangle {
                 && -page.content-y + page.visible-height >= page.content-height - 900px;
             triggered => { AppState.load-comments(AppState.comments-newest, true); }
         }
-        if root.chat-visible && !AppState.chat-floating : TwitchChat { x: root.width - root.chat-width; width: root.chat-width; height: root.height; }
+        if root.queue-visible : QueuePanel { x: root.width - root.side-width; width: root.side-width; height: root.height; }
+        if !root.queue-visible && root.chat-visible && !AppState.chat-floating : TwitchChat { x: root.width - root.side-width; width: root.side-width; height: root.height; }
         page := ScrollView {
             x: 0px;
-            width: root.width - root.chat-width;
+            width: root.width - root.side-width;
             content-width: self.width;
             horizontal-scrollbar-policy: always-off;
             vertical-scrollbar-policy: AppState.player-fullscreen || AppState.player-pip ? always-off : as-needed;
@@ -142,7 +179,7 @@ export component VideoPlayer inherits Rectangle {
                         changed mouse-x => { root.show-controls(); }
                         changed mouse-y => { root.show-controls(); }
                         moved => { root.show-controls(); }
-                        clicked => { if root.menu != 0 { root.menu = 0; } else if root.playable { root.toggle(); } }
+                        clicked => { keys.focus(); if root.menu != 0 { root.menu = 0; } else if root.playable { root.toggle(); } }
                         double-clicked => { root.toggle-fullscreen(); }
                     }
                     if AppState.player-loading || AppState.player-buffering : Rectangle {
@@ -169,8 +206,9 @@ export component VideoPlayer inherits Rectangle {
                         top-touch := TouchArea { moved => { root.show-controls(); } }
                         HorizontalLayout { spacing: 10px; alignment: start; cross-axis-alignment: center;
                             GlassButton { icon: "sidebar"; tip: "Open navigation"; clicked => { AppState.player-sidebar-open = !AppState.player-sidebar-open; } }
+                            GlassButton { icon: "mini-player"; tip: "Minimize to mini-player"; clicked => { AppState.player-minimize(); } }
                             Rectangle {
-                                width: min(crumbs.preferred-width, top.width - 54px); height: 44px; clip: true;
+                                width: min(crumbs.preferred-width, top.width - 108px); height: 44px; clip: true;
                                 background: #18181b99; border-radius: 22px;
                                 crumbs := HorizontalLayout { padding-left: 4px; padding-right: 8px; spacing: 0px; alignment: start; cross-axis-alignment: center;
                                     Rectangle { width: 36px; height: 36px; border-radius: 18px; background: back-touch.has-hover ? #ffffff1a : transparent;
@@ -216,6 +254,7 @@ export component VideoPlayer inherits Rectangle {
                                 label: "Playback position"; maximum: max(1, AppState.player-duration);
                                 value: root.seeking ? root.seek-position : AppState.player-position;
                                 buffered: AppState.player-buffered;
+                                chapters: AppState.player-chapters; segments: AppState.player-segments;
                                 enabled: root.playable && AppState.player-duration > 0;
                                 changed(value) => { root.seek-position = value; root.seeking = true; root.show-controls(); }
                                 cancelled => { root.seeking = false; }
@@ -232,6 +271,7 @@ export component VideoPlayer inherits Rectangle {
                                     clip-y: AppState.player-preview-clip-y;
                                     clip-width: AppState.player-preview-clip-width;
                                     clip-height: AppState.player-preview-clip-height;
+                                    chapter: root.chapter-title(seek-bar.hover-value);
                                     time: root.clock(seek-bar.hover-value);
                                 }
                             }
@@ -239,8 +279,8 @@ export component VideoPlayer inherits Rectangle {
                                 toggle := ControlButton { icon: AppState.player-paused || AppState.player-ended ? "play" : "pause"; tip: AppState.player-paused ? "Play" : "Pause"; enabled: root.playable; clicked => { root.toggle(); } }
                                 if !AppState.player-twitch : ControlButton { icon: "next"; tip: "Next video"; clicked => { AppState.player-next(); } }
                                 if picture.width > 360px : ControlButton { icon: AppState.player-muted ? "mute" : "volume"; tip: AppState.player-muted ? "Unmute" : "Mute"; clicked => { AppState.player-toggle-mute(); } }
-                                if !root.narrow : Rectangle { width: 82px; height: 44px;
-                                    Scrubber { x: 0px; width: 72px; label: "Volume"; maximum: 100; thickness: 3px; fill: white; knob-always: false;
+                                if picture.width > 880px : Rectangle { width: 82px; height: 44px;
+                                    Scrubber { x: 0px; width: 72px; label: "Volume"; maximum: root.volume-limit; thickness: 3px; fill: white; knob-always: false;
                                         value: AppState.player-muted ? 0 : AppState.player-volume;
                                         changed(value) => { AppState.player-volume = value; root.volume-changed(value); }
                                         released(value) => { AppState.player-volume = value; root.volume-changed(value); }
@@ -249,24 +289,40 @@ export component VideoPlayer inherits Rectangle {
                                 if picture.width > 540px : Rectangle { width: time.preferred-width + 8px; height: 44px;
                                     time := Text { x: 4px; text: root.clock(AppState.player-position) + " / " + (AppState.player-duration > 0 ? root.clock(AppState.player-duration) : "LIVE"); color: #e4e4e7; font-size: 13px; vertical-alignment: center; }
                                 }
+                                if AppState.player-chapters.length > 0 && picture.width > 540px : ControlButton {
+                                    text: root.chapter-title(AppState.player-position) == "" ? "Chapters" : root.chapter-title(AppState.player-position);
+                                    tip: "Show chapters"; active: root.menu == 5; clicked => { root.menu = root.menu == 5 ? 0 : 5; }
+                                }
                                 Rectangle { horizontal-stretch: 1; }
                                 if AppState.player-twitch && picture.width > 420px : twitch-bookmark := ControlButton {
                                     property <bool> saved: AppState.twitch-bookmarked(AppState.player-video-id, AppState.twitch-library-epoch);
                                     icon: self.saved ? "bookmark-filled" : "bookmark"; tip: self.saved ? "Remove bookmark" : "Bookmark video"; pressed-state: self.saved;
                                     clicked => { AppState.twitch-toggle-bookmark(AppState.player-video-id); }
                                 }
-                                if picture.width > 420px : ControlButton { text: AppState.player-speed + "×"; tip: "Playback speed"; active: root.menu == 1; clicked => { root.menu = root.menu == 1 ? 0 : 1; } }
+                                if picture.width > 930px : ControlButton { icon: "loop"; tip: "Loop video"; pressed-state: AppState.player-loop; clicked => { root.toggle-loop(); } }
+                                ControlButton { icon: "more"; tip: "Playback controls"; active: root.menu == 6; clicked => { root.menu = root.menu == 6 ? 0 : 6; } }
+                                if picture.width > 720px : ControlButton { text: AppState.player-speed + "×"; tip: "Playback speed"; active: root.menu == 1; clicked => { root.menu = root.menu == 1 ? 0 : 1; } }
                                 if picture.width > 540px : quality-control := ControlButton { text: AppState.player-current-quality != "" ? AppState.player-current-quality : AppState.player-loading ? "Loading…" : "Quality"; tip: AppState.player-current-quality != "" ? "Video quality · " + AppState.player-current-quality : "Video quality"; active: root.menu == 2; clicked => { root.menu = root.menu == 2 ? 0 : 2; } }
                                 if !AppState.player-twitch : subtitles := ControlButton { icon: "subtitles"; tip: AppState.player-subtitle-index > 0 ? "Turn subtitles off (right-click for languages)" : "Choose subtitles"; pressed-state: AppState.player-subtitle-index > 0; active: root.menu == 3;
                                     clicked => { root.subtitles(); }
                                     right-clicked => { root.menu = root.menu == 3 ? 0 : 3; }
                                 }
                                 if AppState.player-twitch && !AppState.player-pip : chat-toggle := ControlButton { icon: "chat-panel"; tip: AppState.chat-open ? "Hide chat" : "Show chat"; pressed-state: AppState.chat-open; clicked => { AppState.chat-open = !AppState.chat-open; } }
+                                if !AppState.player-pip && !AppState.player-fullscreen : queue-toggle := Rectangle {
+                                    width: 44px; height: 44px;
+                                    ControlButton { icon: "queue"; tip: AppState.queue-panel-open ? "Hide queue" : "Show queue"; pressed-state: AppState.queue-panel-open; clicked => { AppState.queue-panel-open = !AppState.queue-panel-open; } }
+                                    if root.queue-upcoming > 0 : Rectangle {
+                                        x: parent.width - self.width - 2px; y: 4px;
+                                        width: max(16px, badge-txt.preferred-width + 8px); height: 16px;
+                                        border-radius: 8px; background: Theme.accent;
+                                        badge-txt := Text { text: root.queue-upcoming > 99 ? "99+" : root.queue-upcoming; color: white; font-size: 10px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                                    }
+                                }
                                 fullscreen := ControlButton { icon: "fullscreen"; tip: "Fullscreen"; clicked => { root.toggle-fullscreen(); } }
                             }
                         }
                         // Sits centred in the control row rather than taking a row of its own.
-                        if root.chrome && !root.narrow && !AppState.player-twitch : Rectangle {
+                        if root.chrome && picture.width > 1150px && AppState.player-chapters.length == 0 && !AppState.player-twitch : Rectangle {
                             x: (parent.width - self.width) / 2; y: parent.height - 12px - 44px + (44px - self.height) / 2;
                             width: hint.preferred-width + 24px; height: 32px;
                             accessible-role: button; accessible-label: "More below"; accessible-action-default => { page.content-y = -root.height; }
@@ -277,8 +333,33 @@ export component VideoPlayer inherits Rectangle {
                             hint-touch := TouchArea { mouse-cursor: pointer; clicked => { page.content-y = -root.height; } }
                         }
                     }
+                    if AppState.player-osd != "" : Rectangle {
+                        x: (parent.width - self.width) / 2;
+                        y: root.overlay ? 74px : 24px;
+                        width: min(parent.width - 32px, osd-label.preferred-width + 28px); height: 34px; border-radius: 17px; background: #141417d9; clip: true;
+                        osd-label := Text { x: 14px; width: parent.width - 28px; height: parent.height; text: AppState.player-osd; horizontal-alignment: center; vertical-alignment: center; color: white; overflow: elide; }
+                    }
+                    if AppState.player-stats-enabled : Rectangle {
+                        x: 16px; y: 70px; width: min(parent.width - 32px, 410px); height: stats-layout.preferred-height; background: #141417e6; border-radius: 8px;
+                        stats-layout := VerticalLayout { padding: 12px; spacing: 6px;
+                            HorizontalLayout { cross-axis-alignment: center;
+                                Text { text: "Stats for nerds"; color: white; horizontal-stretch: 1; }
+                                ControlButton { text: "Close"; tip: "Close stats"; clicked => { AppState.player-set-stats(false); } }
+                            }
+                            Text { text: AppState.player-stats-text == "" ? "Reading stream properties…" : AppState.player-stats-text; font-family: "monospace"; font-size: 12px; color: #eee; wrap: word-wrap; }
+                        }
+                    }
+                    if AppState.player-skip-label != "" || AppState.player-undo-label != "" : Rectangle {
+                        width: pill.preferred-width; height: 44px; x: parent.width - self.width - 16px; y: parent.height - 170px;
+                        background: #141417d9; border-radius: 22px;
+                        pill := HorizontalLayout { padding-left: 12px; padding-right: 6px; spacing: 4px; cross-axis-alignment: center;
+                            if AppState.player-undo-label != "" : Text { text: AppState.player-undo-label; color: white; }
+                            if AppState.player-undo-label != "" : ControlButton { text: "Undo"; tip: "Undo segment skip"; clicked => { AppState.player-segment-skip(true); } }
+                            if AppState.player-skip-label != "" : ControlButton { text: AppState.player-skip-label; tip: self.text; clicked => { AppState.player-segment-skip(false); } }
+                        }
+                    }
                     if root.menu != 0 : MenuSurface {
-                        private property <length> wanted: root.menu == 2 ? 380px : root.menu == 4 || root.menu == 3 ? 320px : 200px;
+                        private property <length> wanted: root.menu == 2 ? 380px : root.menu >= 3 ? 320px : 200px;
                         width: min(self.wanted, parent.width - 24px);
                         height: min(parent.height - 160px, menu-layout.preferred-height);
                         x: root.menu == 4 ? min(parent.width - self.width - 12px, 140px) : max(12px, parent.width - self.width - (root.narrow ? 14px : 28px));
@@ -287,7 +368,7 @@ export component VideoPlayer inherits Rectangle {
                         TouchArea {}
                         ScrollView { horizontal-scrollbar-policy: always-off;
                             menu-layout := VerticalLayout { padding: 6px; spacing: 0px;
-                                if root.menu == 1 : VerticalLayout { for speed in [0.25,0.5,0.75,1,1.25,1.5,1.75,2] : MenuItem { text: speed + "×"; checked: AppState.player-speed == speed; clicked => { AppState.player-set-speed(speed); root.menu = 0; } } }
+                                if root.menu == 1 : VerticalLayout { for speed in [0.25,0.5,0.75,1,1.25,1.5,1.75,2,2.5,3] : MenuItem { text: speed + "×"; checked: AppState.player-speed == speed; clicked => { AppState.player-set-speed(speed); root.menu = 0; } } }
                                 if root.menu == 2 : VerticalLayout {
                                     if AppState.player-qualities-loading : Text { height: 30px; x: 12px; text: "Loading more formats…"; color: Theme.subtle; font-size: 11px; vertical-alignment: center; }
                                     if AppState.player-quality-note != "" : Text { x: 12px; text: AppState.player-quality-note; color: Theme.subtle; font-size: 11px; wrap: word-wrap; }
@@ -309,6 +390,22 @@ export component VideoPlayer inherits Rectangle {
                                         clicked => { if !AppState.player-subtitles-loading && root.playable { root.select-subtitle(index); } }
                                     }
                                 }
+                                if root.menu == 5 : VerticalLayout {
+                                    for chapter in AppState.player-chapters : MenuItem {
+                                        text: chapter.title; detail: chapter.label;
+                                        checked: chapter.start <= AppState.player-position && AppState.player-position < chapter.end;
+                                        clicked => { root.seek(chapter.start); root.menu = 0; AppState.player-feedback(chapter.title); }
+                                    }
+                                }
+                                if root.menu == 6 : VerticalLayout {
+                                    if AppState.player-chapters.length > 0 : MenuItem { text: "Chapters"; clicked => { root.menu = 5; } }
+                                    MenuItem { text: "Playback speed"; detail: AppState.player-speed + "×"; clicked => { root.menu = 1; } }
+                                    MenuItem { text: "Loop video"; checked: AppState.player-loop; clicked => { root.toggle-loop(); } }
+                                    MenuItem { text: "Normalize audio"; checked: AppState.player-normalize; clicked => { AppState.player-set-normalize(!AppState.player-normalize); } }
+                                    MenuItem { text: "Allow volume up to 150%"; checked: AppState.player-volume-boost; clicked => { AppState.player-volume-boost = !AppState.player-volume-boost; if !AppState.player-volume-boost && AppState.player-volume > 100 { root.volume-changed(100); } } }
+                                    MenuItem { text: "Stats for nerds"; checked: AppState.player-stats-enabled; clicked => { root.menu = 0; AppState.player-set-stats(!AppState.player-stats-enabled); } }
+                                    MenuItem { text: "Keyboard shortcuts"; clicked => { root.menu = 0; root.shortcuts-open = true; keys.focus(); } }
+                                }
                                 if root.menu == 4 : VerticalLayout { for crumb[index] in AppState.breadcrumbs : VerticalLayout { if index < root.hidden-crumbs : MenuItem { text: crumb.title; clicked => { AppState.player-breadcrumb(index); root.menu = 0; } } } }
                             }
                         }
@@ -320,7 +417,41 @@ export component VideoPlayer inherits Rectangle {
         if root.chat-visible && AppState.chat-floating : TwitchChatOverlay {
             x: 0px; y: 0px; width: root.width; height: root.height;
         }
+        if root.shortcuts-open : Rectangle {
+            background: #00000099;
+            TouchArea { clicked => { root.shortcuts-open = false; keys.focus(); } }
+            Rectangle {
+                width: min(parent.width - 24px, 410px); height: min(parent.height - 20px, help.preferred-height); border-radius: 12px; background: #202024; clip: true;
+                TouchArea {}
+                ScrollView { horizontal-scrollbar-policy: always-off;
+                    help := VerticalLayout { padding: 16px; spacing: 8px;
+                        HorizontalLayout { cross-axis-alignment: center;
+                            Text { text: "Keyboard shortcuts"; color: white; font-weight: 600; horizontal-stretch: 1; }
+                            ControlButton { text: "Close"; tip: "Close keyboard shortcuts"; clicked => { root.shortcuts-open = false; keys.focus(); } }
+                        }
+                        for line in ["Space / K     Play or pause", "← / →     Seek 5 seconds", "J / L     Seek 10 seconds", "0–9     Seek to 0–90%", "Ctrl + ← / →     Previous / next chapter", "[ / ]     Slower / faster", ", / .     Previous / next frame", "↑ / ↓     Adjust volume", "M     Mute or unmute", "Shift + N / P     Next / previous video", "Shift + L     Loop video", "Shift + I     Stats for nerds", "C     Subtitles", "F     Fullscreen", "? / Esc     Close shortcuts"] : Text { text: line; color: #efeff2; font-size: 14px; }
+                    }
+                }
+            }
+        }
+        osd-timer := Timer { interval: 900ms; running: AppState.player-osd != ""; triggered => { AppState.player-osd = ""; } }
+        undo-timer := Timer { interval: 5s; running: AppState.player-undo-label != ""; triggered => { AppState.player-undo-label = ""; } }
         key-pressed(event) => {
+            if !keys.has-focus || AppState.sync-menu-open { return reject; }
+            if event.text == "?" {
+                if !event.repeat { root.shortcuts-open = !root.shortcuts-open; }
+                return accept;
+            }
+            if root.shortcuts-open { return reject; }
+            if event.modifiers.control || event.modifiers.alt || event.modifiers.meta { return reject; }
+            let digit = event.text == "0" ? 0 : event.text == "1" ? 1 : event.text == "2" ? 2 : event.text == "3" ? 3 : event.text == "4" ? 4 : event.text == "5" ? 5 : event.text == "6" ? 6 : event.text == "7" ? 7 : event.text == "8" ? 8 : event.text == "9" ? 9 : -1;
+            if root.playable && digit >= 0 && !event.modifiers.shift && AppState.player-duration > 0 {
+                let fraction = digit / 10;
+                root.seek(AppState.player-duration * fraction);
+                AppState.player-feedback(round(fraction * 100) + "%");
+                return accept;
+            }
+            if root.playable && (event.text == "[" || event.text == "]") { root.step-speed(event.text == "]"); return accept; }
             let dir = root.frame-key(event.text);
             if dir == 0 || !root.playable { return reject; }
             if !event.repeat {
@@ -341,18 +472,24 @@ export component VideoPlayer inherits Rectangle {
         changed has-focus => { if !self.has-focus { root.frame-dir = 0; root.frame-held = false; } }
         Timer { interval: 250ms; running: root.frame-dir != 0 && !root.frame-held; triggered => { root.frame-held = true; } }
         Timer { interval: 2ms; running: root.frame-dir != 0 && root.frame-held && root.playable; triggered => { AppState.player-frame-step(root.frame-dir < 0); } }
-        hide-controls := Timer { interval: 3000ms; running: true; triggered => { if !root.seeking && surface.mouse-y > 80px && surface.mouse-y < picture.height - 230px { root.controls-visible = false; } } }
-        KeyBinding { keys: @keys(Space); enabled: root.playable; activated => { root.toggle(); root.show-controls(); } }
-        KeyBinding { keys: @keys(K); enabled: root.playable; activated => { root.toggle(); root.show-controls(); } }
-        KeyBinding { keys: @keys(F); activated => { root.toggle-fullscreen(); } }
-        KeyBinding { keys: @keys(M); activated => { AppState.player-toggle-mute(); } }
-        KeyBinding { keys: @keys(C); enabled: !AppState.player-twitch; activated => { root.subtitles(); } }
-        KeyBinding { keys: @keys(LeftArrow); activated => { root.seek(max(0,AppState.player-position - 5)); root.show-controls(); } }
-        KeyBinding { keys: @keys(RightArrow); activated => { root.seek(AppState.player-position + 5); root.show-controls(); } }
-        KeyBinding { keys: @keys(J); activated => { root.seek(max(0,AppState.player-position - 10)); } }
-        KeyBinding { keys: @keys(L); activated => { root.seek(AppState.player-position + 10); } }
-        KeyBinding { keys: @keys(UpArrow); enabled: page.content-y >= -1px; activated => { root.volume-changed(min(100,AppState.player-volume + 5)); } }
-        KeyBinding { keys: @keys(DownArrow); enabled: page.content-y >= -1px; activated => { root.volume-changed(max(0,AppState.player-volume - 5)); } }
-        KeyBinding { keys: @keys(Escape); activated => { if AppState.sync-menu-open { AppState.sync-menu-open = false; } else if root.menu != 0 { root.menu = 0; } else if AppState.player-sidebar-open { AppState.player-sidebar-open = false; } else if AppState.chat-open { AppState.chat-open = false; } else if AppState.player-fullscreen { root.toggle-fullscreen(); } else if AppState.player-pip { AppState.player-toggle-pip(); } else { root.close(); } } }
+        hide-controls := Timer { interval: max(AppState.controls-hide-ms, 1) * 1ms; running: AppState.controls-hide-ms > 0; triggered => { if !root.seeking && surface.mouse-y > 80px && surface.mouse-y < picture.height - 230px { root.controls-visible = false; } } }
+        KeyBinding { keys: @keys(Control+LeftArrow); enabled: root.shortcuts-active; activated => { AppState.player-chapter-step(-1); } }
+        KeyBinding { keys: @keys(Control+RightArrow); enabled: root.shortcuts-active; activated => { AppState.player-chapter-step(1); } }
+        KeyBinding { keys: @keys(Shift+N); enabled: root.shortcuts-active; activated => { AppState.player-next(); } }
+        KeyBinding { keys: @keys(Shift+P); enabled: root.shortcuts-active; activated => { AppState.player-prev(); } }
+        KeyBinding { keys: @keys(Shift+L); enabled: root.shortcuts-active; activated => { root.toggle-loop(); } }
+        KeyBinding { keys: @keys(Shift+I); enabled: root.shortcuts-active; activated => { AppState.player-set-stats(!AppState.player-stats-enabled); } }
+        KeyBinding { keys: @keys(Space); enabled: root.shortcuts-active && root.playable; activated => { root.toggle(); root.show-controls(); } }
+        KeyBinding { keys: @keys(K); enabled: root.shortcuts-active && root.playable; activated => { root.toggle(); root.show-controls(); } }
+        KeyBinding { keys: @keys(F); enabled: root.shortcuts-active; activated => { root.toggle-fullscreen(); } }
+        KeyBinding { keys: @keys(M); enabled: root.shortcuts-active; activated => { AppState.player-feedback(AppState.player-muted ? "Unmuted" : "Muted"); AppState.player-toggle-mute(); } }
+        KeyBinding { keys: @keys(C); enabled: root.shortcuts-active && !AppState.player-twitch; activated => { root.subtitles(); } }
+        KeyBinding { keys: @keys(LeftArrow); enabled: root.shortcuts-active && root.playable; activated => { root.jump(-5); } }
+        KeyBinding { keys: @keys(RightArrow); enabled: root.shortcuts-active && root.playable; activated => { root.jump(5); } }
+        KeyBinding { keys: @keys(J); enabled: root.shortcuts-active; activated => { root.jump(-10); } }
+        KeyBinding { keys: @keys(L); enabled: root.shortcuts-active; activated => { root.jump(10); } }
+        KeyBinding { keys: @keys(UpArrow); enabled: root.shortcuts-active && page.content-y >= -1px; activated => { root.adjust-volume(5); } }
+        KeyBinding { keys: @keys(DownArrow); enabled: root.shortcuts-active && page.content-y >= -1px; activated => { root.adjust-volume(-5); } }
+        KeyBinding { keys: @keys(Escape); activated => { if root.shortcuts-open { root.shortcuts-open = false; keys.focus(); } else if AppState.sync-menu-open { AppState.sync-menu-open = false; } else if root.menu != 0 { root.menu = 0; } else if AppState.player-sidebar-open { AppState.player-sidebar-open = false; } else if AppState.queue-panel-open { AppState.queue-panel-open = false; } else if AppState.chat-open { AppState.chat-open = false; } else if AppState.player-fullscreen { root.toggle-fullscreen(); } else if AppState.player-pip { AppState.player-toggle-pip(); } else { root.close(); } } }
     }
 }

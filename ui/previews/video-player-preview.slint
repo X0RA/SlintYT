@@ -2,7 +2,7 @@ import { Button, Palette } from "std-widgets.slint";
 import { VideoPlayer } from "../views/video-player.slint";
 import { SyncMenu } from "../components/sync-menu.slint";
 import { AppState } from "../state.slint";
-export { ChatRow, ChatImage, AppState, BrowserProfile, VideoData, FeedSection, CommentData, Breadcrumb, LinkData } from "../state.slint";
+export { ChapterData, TimelineSegment, ChatRow, ChatImage, AppState, BrowserProfile, VideoData, FeedSection, CommentData, Breadcrumb, LinkData } from "../state.slint";
 
 export component AppWindow inherits Window {
     title: "Video player preview";
@@ -17,6 +17,16 @@ export component AppWindow inherits Window {
         AppState.player-position = 146;
         AppState.player-muted = true;
         AppState.player-duration = 3726;
+        AppState.player-chapters = [
+            {title: "Introduction", start: 0, end: 90, label: "0:00"},
+            {title: "Inside the workshop", start: 90, end: 2800, label: "1:30"},
+            {title: "Closing thoughts", start: 2800, end: 3726, label: "46:40"}
+        ];
+        AppState.player-segments = [
+            {start: 180, end: 420, color: #00d400, label: "sponsor"},
+            {start: 1600, end: 1740, color: #cc00ff, label: "interaction"}
+        ];
+        AppState.player-stats-text = "1920 × 1080   59.9 fps\nVideo   av1   4.2 Mb/s\nHW dec  vaapi\nDrops   0\nAudio   opus   128 kb/s\nCache   12.4 s";
         AppState.player-current-quality = "720p · AV1";
         AppState.player-subtitles = ["Off", "English [en] · uploaded", "English [en] · automatic", "German [de] · automatic"];
         AppState.player-qualities = ["Use playback settings", "2160p 60fps", "1080p 60fps", "720p 30fps"];
@@ -24,6 +34,13 @@ export component AppWindow inherits Window {
         AppState.player-quality-details = ["Preferred quality and codec", "av01.0.12M.08 + opus · webm · https · 401 · SDR", "vp09.00.41.08 + opus · webm · https · 303 · SDR", "avc1.64001F + mp4a.40.2 · mp4 · https · 22 · unavailable"];
     }
     VerticalLayout {
+        HorizontalLayout {
+            Button { text: "Stats"; clicked => { AppState.player-stats-enabled = !AppState.player-stats-enabled; player.focus(); } }
+            Button { text: "OSD"; clicked => { AppState.player-feedback("Volume 85%"); player.focus(); } }
+            Button { text: "Shortcuts"; clicked => { player.shortcuts-open = !player.shortcuts-open; player.focus(); } }
+            Button { text: "Skip button"; clicked => { AppState.player-skip-label = AppState.player-skip-label == "" ? "Skip intro" : ""; } }
+            Button { text: "Undo pill"; clicked => { AppState.player-undo-label = "Skipped sponsor"; AppState.player-undo-serial += 1; } }
+        }
         // Must be non-zero on first display, without pressing Compact/resizing.
         Text { text: "Initial video surface: " + round(AppState.player-width) + " × " + round(AppState.player-height); color: white; }
         HorizontalLayout {
@@ -39,6 +56,7 @@ export component AppWindow inherits Window {
         }
         HorizontalLayout {
             Button { text: "Sync popover"; clicked => { AppState.sync-menu-open = true; player.focus(); } }
+            Button { text: AppState.controls-hide-ms == 0 ? "Hide controls: never" : "Hide controls: " + (AppState.controls-hide-ms / 1000) + "s"; clicked => { AppState.controls-hide-ms = AppState.controls-hide-ms == 3000 ? 2000 : AppState.controls-hide-ms == 2000 ? 5000 : AppState.controls-hide-ms == 5000 ? 0 : 3000; } }
             Button { text: "Subtitles loading"; clicked => { AppState.player-subtitles-loading = !AppState.player-subtitles-loading; } }
             Button { text: "No subtitles"; clicked => { AppState.player-subtitles-loading = false; AppState.player-subtitles = ["Off"]; AppState.player-subtitle-index = 0; AppState.player-subtitle-note = "No subtitles available."; } }
             Button { text: "Subtitle error"; clicked => { AppState.player-subtitles-loading = false; AppState.player-subtitle-index = 0; AppState.player-subtitle-note = "Could not load subtitles. Try another track or refresh streams."; } }
@@ -69,6 +87,7 @@ export component AppWindow inherits Window {
             Button { text: "Compact"; clicked => { root.width = root.width == 720px ? 480px : 720px; root.height = 650px; AppState.player-title = "A very long video title that should elide without pushing the Back button off the screen"; } }
         }
         player := VideoPlayer {
+            chapter-title(pos) => { return pos < 90 ? "Introduction" : pos < 2800 ? "Inside the workshop" : "Closing thoughts"; }
             select-subtitle(index) => { AppState.player-subtitle-index = index; AppState.player-subtitle-note = ""; }
             select-quality(index) => { AppState.player-quality-index = index; AppState.player-current-quality = index == 1 ? "2160p · AV1" : index == 2 ? "1080p · VP9" : index == 3 ? "720p · H.264" : "720p · AV1"; }
             toggle => { AppState.player-paused = !AppState.player-paused; AppState.player-ended = false; }

@@ -176,6 +176,22 @@ impl Library {
         Some(entry.bookmarked_at.is_some())
     }
 
+    /// Forgets every saved position, keeping bookmarks, follows and searches.
+    /// Returns whether anything changed.
+    pub fn clear_progress(&mut self) -> bool {
+        // Entries stay in memory, so a video playing now keeps recording;
+        // saving drops the ones that are neither watched nor bookmarked.
+        let mut changed = false;
+        for entry in self.videos.values_mut() {
+            if entry.watched_at > 0 || entry.position > 0. {
+                entry.position = 0.;
+                entry.watched_at = 0;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     pub fn bookmarked(&self, id: &str) -> bool {
         self.entry(id).is_some_and(|e| e.bookmarked_at.is_some())
     }
@@ -204,6 +220,18 @@ impl Library {
             .filter(|e| e.bookmarked_at.is_some())
             .cloned()
             .collect()
+    }
+
+    /// Watched VODs, most recently watched first.
+    pub fn watched(&self) -> Vec<Entry> {
+        let mut entries: Vec<_> = self
+            .videos
+            .values()
+            .filter(|e| e.watched_at > 0)
+            .cloned()
+            .collect();
+        entries.sort_by_key(|e| std::cmp::Reverse(e.watched_at));
+        entries
     }
 
     fn entry(&self, id: &str) -> Option<&Entry> {
@@ -409,6 +437,31 @@ mod tests {
         // Only looked up, so it was not kept.
         assert!(!library.known("3"));
         assert_eq!(library.bookmarks().len(), 1);
+    }
+
+    #[test]
+    fn clearing_progress_keeps_bookmarks_and_follows() {
+        let mut library = Library::default();
+        library.remember(video("1", 3600));
+        library.remember(video("2", 600));
+        library.record("1", 1800., 3600., 10);
+        library.record("2", 300., 600., 10);
+        library.toggle_bookmark("2", 20);
+        assert!(library.toggle_follow(
+            Follow {
+                login: "runner".into(),
+                ..Follow::default()
+            },
+            30
+        ));
+        assert!(library.clear_progress());
+        assert!(!library.clear_progress());
+        assert_eq!(library.progress("1"), 0.);
+        assert_eq!(library.resume("2"), None);
+        assert!(library.bookmarked("2"));
+        assert!(library.following("runner"));
+        // A video still playing can keep recording.
+        assert!(library.record("1", 60., 3600., 40));
     }
 
     #[test]

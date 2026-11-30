@@ -10,16 +10,27 @@ export component AppWindow inherits Window {
         { id: "1", title: "Any% world record attempts", subtitle: "GamesDoneQuick", metadata: "Celeste · 12.5K views · 2026-11-04", duration: "1:50:31" },
         { id: "2", title: "A very long video title that should elide because it does not fit inside the available width of this row at all", subtitle: "GamesDoneQuick", metadata: "1 view · 2026-01-02", duration: "12:04" },
     ]; }
+    function clips() { root.clear(); AppState.twitch-user-tab = 3; AppState.twitch-user-sort = 0; AppState.twitch-user-videos = [
+        { id: "twitch-clip:AmazingClip-1", title: "Frame-perfect pixel jump save", subtitle: "GamesDoneQuick", metadata: "Celeste · 18.4K views · 2026-11-05", duration: "0:28", kind: "Clip" },
+        { id: "twitch-clip:AmazingClip-2", title: "Couch reaction to world record split", subtitle: "GamesDoneQuick", metadata: "Super Metroid · 9.1K views · 2026-11-03", duration: "0:45", kind: "Clip" },
+    ]; }
     init => {
+        AppState.twitch-user-login = "gamesdonequick";
         AppState.twitch-user-name = "GamesDoneQuick"; AppState.twitch-user-initials = "GD";
         AppState.twitch-user-meta = "@gamesdonequick · 2.1M followers";
         AppState.twitch-user-description = "Games Done Quick is a series of events and daily broadcasts with the goal of spreading the joy of speedrunning. This mock description is long enough to wrap onto a second line.";
+        AppState.twitch-user-live = true;
+        AppState.twitch-user-live-title = "AGDQ 2026 Charity Speedrun Marathon — Celeste Any%";
+        AppState.twitch-user-live-game = "Celeste";
+        AppState.twitch-user-live-viewers = "42.3K";
         root.videos();
     }
     VerticalLayout {
         TwitchUserPage { vertical-stretch: 1; }
         HorizontalLayout { height: 44px; spacing: 8px; padding: 4px;
-            Button { text: "Videos"; clicked => { root.videos(); } }
+            Button { text: "Videos"; clicked => { AppState.twitch-user-tab = 0; root.videos(); } }
+            Button { text: "Clips"; clicked => { root.clips(); } }
+            Button { text: AppState.twitch-user-live ? "Offline" : "Live"; clicked => { AppState.twitch-user-live = !AppState.twitch-user-live; } }
             Button { text: "Loading"; clicked => { root.clear(); AppState.twitch-user-busy = true; } }
             Button { text: "None"; clicked => { root.clear(); } }
             Button { text: "Error"; clicked => { root.clear(); AppState.twitch-user-error = "This Twitch user could not be found."; } }

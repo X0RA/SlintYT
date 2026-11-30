@@ -1,5 +1,5 @@
 //! Link timestamps without interpreting user comments as Markdown or HTML.
-fn seconds(token: &str) -> Option<u32> {
+pub(crate) fn seconds(token: &str) -> Option<u32> {
     let parts: Vec<_> = token.split(':').collect();
     if !(2..=3).contains(&parts.len()) || parts[0].is_empty() {
         return None;

@@ -15,6 +15,7 @@ export component Icon inherits Image {
         : root.name == "back" ? @image-url("../images/back.svg")
         : root.name == "play" ? @image-url("../images/play.svg")
         : root.name == "pause" ? @image-url("../images/pause.svg")
+        : root.name == "loop" ? @image-url("../images/loop.svg")
         : root.name == "next" ? @image-url("../images/next.svg")
         : root.name == "volume" ? @image-url("../images/volume.svg")
         : root.name == "mute" ? @image-url("../images/mute.svg")
@@ -41,5 +42,7 @@ export component Icon inherits Image {
         : root.name == "chevron-left" ? @image-url("../images/chevron-left.svg")
         : root.name == "globe" ? @image-url("../images/globe.svg")
         : root.name == "twitch" ? @image-url("../images/twitch.svg")
+        : root.name == "queue" ? @image-url("../images/queue.svg")
+        : root.name == "mini-player" ? @image-url("../images/mini-player.svg")
         : @image-url("../images/playlist.svg");
 }

@@ -10,12 +10,13 @@ import { SearchBar } from "../components/search-bar.slint";
 import { TwitchResultRow } from "../components/twitch-result-row.slint";
 export component TwitchUserPage inherits Rectangle {
     private property <bool> narrow: root.width < 700px;
-    private property <[string]> tabs: ["Past broadcasts", "Highlights", "Uploads"];
+    private property <[string]> tabs: ["Past broadcasts", "Highlights", "Uploads", "Clips"];
     private property <string> filter: AppState.twitch-user-filter;
     changed filter => { AppState.twitch-user-filter-changed(); }
     function select-tab(tab: int) {
         if AppState.twitch-user-tab == tab { return; }
         AppState.twitch-user-tab = tab;
+        AppState.twitch-user-sort = 0;
         AppState.twitch-user-reload();
     }
     background: Theme.background;
@@ -47,12 +48,53 @@ export component TwitchUserPage inherits Rectangle {
                     clicked => { AppState.twitch-toggle-follow({ id: AppState.twitch-user-login, title: AppState.twitch-user-name, picture: AppState.twitch-user-avatar }); }
                 }
             }
+            if AppState.twitch-user-live : twitch-live-banner := Rectangle {
+                border-radius: 12px; border-width: 1px; border-color: #dc262680; background: #dc26261a;
+                height: live-banner-layout.preferred-height;
+                live-banner-layout := HorizontalLayout {
+                    padding: 14px; spacing: 14px; cross-axis-alignment: center;
+                    Rectangle {
+                        horizontal-stretch: 0;
+                        width: live-pill-text.preferred-width + 14px; height: 22px; border-radius: 5px; background: #dc2626;
+                        live-pill-text := Text {
+                            text: AppState.twitch-user-live-viewers != "" ? "LIVE · " + AppState.twitch-user-live-viewers : "LIVE";
+                            color: white; font-size: 11px; font-weight: 700;
+                            horizontal-alignment: center; vertical-alignment: center;
+                        }
+                    }
+                    VerticalLayout { horizontal-stretch: 1; min-width: 0px; spacing: 2px; alignment: center;
+                        Text {
+                            text: AppState.twitch-user-live-title != "" ? AppState.twitch-user-live-title : "Live now";
+                            color: Theme.text; font-size: 14px; font-weight: 600; overflow: elide;
+                        }
+                        if AppState.twitch-user-live-game != "" : Text {
+                            text: AppState.twitch-user-live-game;
+                            color: Theme.muted; font-size: 12px; overflow: elide;
+                        }
+                    }
+                    twitch-watch-live := ActionButton {
+                        height: 36px; text: "Watch live"; primary: true;
+                        clicked => {
+                            AppState.twitch-play(
+                                "twitch-live:" + AppState.twitch-user-login,
+                                AppState.twitch-user-live-title != "" ? AppState.twitch-user-live-title : AppState.twitch-user-name + " (Live)",
+                                AppState.twitch-user-name
+                            );
+                        }
+                    }
+                }
+            }
             HorizontalLayout { spacing: 12px; alignment: start;
                 for tab[index] in root.tabs : PillRadio { label: tab; checked: AppState.twitch-user-tab == index; selected => { root.select-tab(index); } }
             }
             HorizontalLayout { height: 48px; spacing: 12px; alignment: start; cross-axis-alignment: center;
                 twitch-user-search := SearchBar { width: min(600px, max(100px, root.width - 200px)); placeholder: "Search " + root.tabs[AppState.twitch-user-tab]; text <=> AppState.twitch-user-filter; }
-                twitch-user-sort := Choice { options: ["Newest", "Most viewed"]; label: "Sort videos"; current-index <=> AppState.twitch-user-sort; selected => { AppState.twitch-user-reload(); } }
+                twitch-user-sort := Choice {
+                    options: AppState.twitch-user-tab == 3 ? ["Past week", "Past month", "All time", "Past 24 hours"] : ["Newest", "Most viewed"];
+                    label: AppState.twitch-user-tab == 3 ? "Clip timeframe" : "Sort videos";
+                    current-index <=> AppState.twitch-user-sort;
+                    selected => { AppState.twitch-user-reload(); }
+                }
             }
             VerticalLayout { spacing: 0px;
                 for item in AppState.twitch-user-videos : TwitchResultRow {

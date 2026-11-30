@@ -1,13 +1,20 @@
 // Regression preview: rounded text layers, pixel geometry and active icons.
+// Also covers the wired Video engine, Interface, Watch status, Feed, Account
+// and Storage rows, the restart notices, and Dark / Light / accent switching.
 import { SettingsPage } from "../views/settings.slint";
 import { AppState } from "../state.slint";
-import { Palette, ScrollView } from "std-widgets.slint";
-export { AppState, BrowserProfile, VideoData, FeedSection, CommentData, Breadcrumb, LinkData } from "../state.slint";
+import { ScrollView, Button } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { ThemeSync } from "../components/theme-sync.slint";
+export { ChapterData, TimelineSegment, AppState, BrowserProfile, VideoData, FeedSection, CommentData, Breadcrumb, LinkData, BlockedChannelData } from "../state.slint";
 export component AppWindow inherits Window {
     in-out property <string> folder-action;
-    title: "settings preview"; preferred-width: 1100px; height: 760px; min-width: 480px; background: #0e0e10;
+    title: "settings preview"; preferred-width: 1100px; height: 760px; min-width: 480px; background: Theme.background;
     init => {
+        AppState.sponsorblock-enabled = true;
         AppState.hide-shorts = true;
+        AppState.blocked-keywords = ["spoiler", "clickbait"];
+        AppState.blocked-channels = [{ id: "UC1", name: "Daily Spoilers TV" }];
         AppState.playback-quality = 3;
         AppState.playback-codec = 1;
         AppState.playback-speed = 3;
@@ -25,7 +32,23 @@ export component AppWindow inherits Window {
         AppState.bookmark-destination-label = "slintyt-bookmarks · PRIVATE";
         AppState.bookmark-destination-id = "mock-playlist";
         AppState.bookmark-choices = [{title:"A long private playlist name to test wrapping · PRIVATE",url:"mock-playlist"},{title:"Public examples · PUBLIC",url:"public"}];
-        Palette.color-scheme = ColorScheme.dark;
+        // Wired rows from Video engine, Interface, Watch status, Feed and Account.
+        AppState.playback-media-key-next = 2;
+        AppState.engine-hwdec = 1;
+        AppState.engine-buffer = 2;
+        AppState.engine-load-conf = true;
+        AppState.engine-extra-options = "deband=yes sub-font=\"Noto Sans\"";
+        AppState.engine-log-level = 0;
+        AppState.engine-restart-needed = true;
+        AppState.interface-scale = 0;
+        AppState.interface-scale-startup = 0;
+        AppState.interface-controls-hide = 3;
+        AppState.controls-hide-ms = 0;
+        AppState.watch-threshold = 2;
+        AppState.sync-progress = true;
+        AppState.hide-watched = true;
+        AppState.hide-live = true;
+        AppState.refresh-on-launch = false;
         AppState.initializing = false;
         AppState.managed-tools = true;
         AppState.tools-versions = "yt-dlp 2026.08.19 · Deno 2.9.7";
@@ -40,9 +63,20 @@ export component AppWindow inherits Window {
         AppState.comments = [{id:"mock",author:"@viewer",initials:"V",text:"A thoughtful comment with enough text to test wrapping across the available width.",metadata:"2 hours ago",likes:"42",replies:3}];
         AppState.recommendations = [{id:"abcdefghijk",title:"A recommended video",channel:"Workshop",initials:"W",metadata:"12K views · 1 day ago",duration:"12:34",thumbnail:@image-url("mock-thumbnail.svg")}];
     }
+    // Applies Appearance and Accent color, as AppWindow does in the app.
+    ThemeSync { mode: AppState.theme-mode; accent: AppState.accent-index; }
+    // Shortcuts for the states that otherwise need a scroll or a restart.
+    HorizontalLayout {
+        x: 24px; y: 8px; width: parent.width - 48px; height: 32px; spacing: 8px; alignment: start;
+        Button { text: Theme.light ? "Dark" : "Light"; clicked => { AppState.theme-mode = Theme.light ? 0 : 1; } }
+        Button { text: "Next accent"; clicked => { AppState.accent-index = mod(AppState.accent-index + 1, 5); } }
+        Button { text: AppState.interface-scale == AppState.interface-scale-startup ? "Change scale" : "Reset scale"; clicked => { AppState.interface-scale = AppState.interface-scale == AppState.interface-scale-startup ? 3 : AppState.interface-scale-startup; } }
+        Button { text: AppState.engine-restart-needed ? "Hide restart notice" : "Show restart notice"; clicked => { AppState.engine-restart-needed = !AppState.engine-restart-needed; } }
+        Button { text: "Clear storage (toast)"; clicked => { AppState.toast = "Thumbnail cache cleared"; root.folder-action = "Clear cache requested (mock)"; } }
+    }
     SettingsPage {
-        x: 24px; y: 24px; width: parent.width - 48px; height: parent.height - 72px;
+        x: 24px; y: 48px; width: parent.width - 48px; height: parent.height - 96px;
         open-data-folder => { root.folder-action = "Open folder requested (mock — no files opened)"; }
     }
-    Text { x: 24px; y: parent.height - 28px; width: parent.width - 48px; text: root.folder-action; color: #a0a0aa; font-size: 13px; }
+    Text { x: 24px; y: parent.height - 28px; width: parent.width - 48px; text: root.folder-action; color: Theme.muted; font-size: 13px; }
 }

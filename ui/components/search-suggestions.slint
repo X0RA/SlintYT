@@ -1,0 +1,85 @@
+import { Theme } from "../theme.slint";
+import { AppState } from "../state.slint";
+import { Icon } from "icon.slint";
+
+// Floating overlay under SearchBar showing matching recent searches and live suggestions.
+export component SearchSuggestions inherits Rectangle {
+    in property <[string]> recent: AppState.search-recent-items;
+    in property <[string]> suggestions: AppState.search-suggestion-items;
+    callback picked(string);
+    callback remove-recent(string);
+    callback clear-recent();
+    remove-recent(q) => { AppState.search-recent-remove(q); }
+    clear-recent => { AppState.search-recent-clear(); }
+
+    height: list.preferred-height;
+    border-radius: 18px;
+    border-width: 1px;
+    border-color: #44444e;
+    background: #1a1a1e;
+    drop-shadow-color: #000000aa;
+    drop-shadow-blur: 24px;
+    drop-shadow-offset-y: 10px;
+    clip: true;
+
+    // Prevents clicks between rows from reaching the page underneath.
+    TouchArea {}
+
+    list := VerticalLayout {
+        padding-top: 6px; padding-bottom: 6px;
+
+        if root.recent.length > 0 : VerticalLayout {
+            HorizontalLayout { height: 30px; padding-left: 18px; padding-right: 14px;
+                Text { text: "Recent searches"; color: Theme.subtle; font-size: 12px; font-weight: 500; vertical-alignment: center; horizontal-stretch: 1; }
+                Rectangle {
+                    width: clear-label.preferred-width;
+                    accessible-role: button; accessible-label: "Clear recent searches";
+                    accessible-action-default => { root.clear-recent(); }
+                    clear-label := Text { text: "Clear all"; color: clear-touch.has-hover ? Theme.text : Theme.muted; font-size: 12px; vertical-alignment: center; }
+                    clear-touch := TouchArea { mouse-cursor: pointer; clicked => { root.clear-recent(); } }
+                }
+            }
+            for item in root.recent : Rectangle {
+                height: 38px;
+                background: rec-touch.has-hover ? Theme.hover : transparent;
+                accessible-role: button; accessible-label: "Search for " + item;
+                accessible-action-default => { root.picked(item); }
+                rec-touch := TouchArea { mouse-cursor: pointer; clicked => { root.picked(item); } }
+                HorizontalLayout {
+                    padding-left: 18px; padding-right: 10px; spacing: 12px;
+                    Icon { name: "clock"; width: 16px; height: 16px; y: (parent.height - self.height) / 2; tint: Theme.subtle; }
+                    Text { text: item; color: Theme.text; font-size: 14px; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+                    Rectangle {
+                        width: 28px; height: 28px; y: (parent.height - self.height) / 2; border-radius: 14px;
+                        background: rm-touch.has-hover ? #34343d : transparent;
+                        opacity: rec-touch.has-hover || rm-touch.has-hover ? 1 : 0;
+                        accessible-role: button; accessible-label: "Remove " + item;
+                        accessible-action-default => { root.remove-recent(item); }
+                        Icon { name: "close"; width: 12px; height: 12px; tint: rm-touch.has-hover ? Theme.text : Theme.subtle; }
+                        rm-touch := TouchArea { mouse-cursor: pointer; clicked => { root.remove-recent(item); } }
+                    }
+                }
+            }
+        }
+
+        if root.recent.length > 0 && root.suggestions.length > 0 : Rectangle {
+            height: 9px;
+            Rectangle { x: 16px; y: 4px; width: parent.width - 32px; height: 1px; background: #2a2a32; }
+        }
+
+        if root.suggestions.length > 0 : VerticalLayout {
+            for item in root.suggestions : Rectangle {
+                height: 38px;
+                background: sug-touch.has-hover ? Theme.hover : transparent;
+                accessible-role: button; accessible-label: "Search for " + item;
+                accessible-action-default => { root.picked(item); }
+                sug-touch := TouchArea { mouse-cursor: pointer; clicked => { root.picked(item); } }
+                HorizontalLayout {
+                    padding-left: 18px; padding-right: 14px; spacing: 12px;
+                    Icon { name: "search"; width: 16px; height: 16px; y: (parent.height - self.height) / 2; tint: Theme.subtle; }
+                    Text { text: item; color: Theme.text; font-size: 14px; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+                }
+            }
+        }
+    }
+}

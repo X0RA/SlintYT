@@ -50,7 +50,7 @@ export component TwitchChat inherits Rectangle {
     VerticalLayout { padding: 1px; spacing: 0px;
         if !root.floating : Rectangle { height: 56px; background: Theme.surface;
             HorizontalLayout { padding-left: 14px; padding-right: 8px; spacing: 8px;
-                Text { text: "Chat replay"; min-width: 0px; overflow: elide; color: Theme.strong; font-size: 15px; font-weight: 600; vertical-alignment: center; }
+                Text { text: AppState.chat-live ? "Live chat" : "Chat replay"; min-width: 0px; overflow: elide; color: Theme.strong; font-size: 15px; font-weight: 600; vertical-alignment: center; }
                 Rectangle {
                     width: min(80px, max(58px, root.width * 0.25));
                     ChatSizeSlider { width: parent.width; y: (parent.height - self.height) / 2; }
@@ -88,14 +88,14 @@ export component TwitchChat inherits Rectangle {
         // Fixed height status strip, so toggling follow or busy never resizes the list.
         if !root.floating : HorizontalLayout { height: 30px; padding-left: 14px; padding-right: 8px; spacing: 8px; cross-axis-alignment: center;
             Text {
-                text: AppState.chat-follow ? "Following playback" : "Reading earlier messages";
-                color: Theme.subtle; font-size: 11px; overflow: elide; min-width: 0px; horizontal-stretch: 1;
+                text: AppState.chat-live ? (AppState.chat-follow ? "Live" : "Paused") : (AppState.chat-follow ? "Following playback" : "Reading earlier messages");
+                color: AppState.chat-live && AppState.chat-follow ? #f87171 : Theme.subtle; font-size: 11px; overflow: elide; min-width: 0px; horizontal-stretch: 1;
             }
             if AppState.chat-busy : HorizontalLayout { spacing: 6px; cross-axis-alignment: center;
                 Spinner { width: 12px; height: 12px; }
-                Text { text: "Loading…"; color: Theme.muted; font-size: 11px; }
+                Text { text: AppState.chat-live ? "Connecting…" : "Loading…"; color: Theme.muted; font-size: 11px; }
             }
-            if !AppState.chat-busy && AppState.chat-has-earlier : ChatPill {
+            if !AppState.chat-live && !AppState.chat-busy && AppState.chat-has-earlier : ChatPill {
                 quiet: true; text: "Load earlier messages";
                 clicked => { root.earlier(); }
             }
@@ -183,7 +183,7 @@ export component TwitchChat inherits Rectangle {
             }
         }
         if (!root.floating || root.controls-visible) && !AppState.chat-busy && AppState.chat-error == "" && AppState.chat-rows.length == 0 : Text {
-            text: "No messages at this point in the video."; color: Theme.muted; font-size: 12px; wrap: word-wrap;
+            text: AppState.chat-live ? "Waiting for live chat messages…" : "No messages at this point in the video."; color: Theme.muted; font-size: 12px; wrap: word-wrap;
         }
         if !root.floating && AppState.chat-error != "" : VerticalLayout { padding: 12px; spacing: 8px;
             Text { text: AppState.chat-error; color: #ffaaa5; font-size: 12px; wrap: word-wrap; }
@@ -193,7 +193,7 @@ export component TwitchChat inherits Rectangle {
     // Overlaid on the list's bottom edge rather than laid out below it, so the list height stays put.
     if !root.floating && !AppState.chat-follow : ChatPill {
         x: (parent.width - self.width) / 2; y: messages.y + messages.height - self.height - 14px;
-        text: "Jump to current";
+        text: AppState.chat-live ? "Resume live chat" : "Jump to current";
         clicked => { AppState.chat-follow = true; }
     }
     if root.floating && root.controls-visible && (!AppState.chat-follow || AppState.chat-error != "" || AppState.chat-busy) : HorizontalLayout {

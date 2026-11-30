@@ -61,11 +61,13 @@ impl FeedPage {
                 video.channel = info.name.clone();
                 video.channel_id = info.id.clone();
             }
-            if matches!(view, View::History | View::Playlist(_))
-                || !self
-                    .videos
-                    .iter()
-                    .any(|v| v.id == video.id && v.playlist == video.playlist)
+            if matches!(
+                view,
+                View::History | View::HistorySearch(_) | View::Playlist(_)
+            ) || !self
+                .videos
+                .iter()
+                .any(|v| v.id == video.id && v.playlist == video.playlist)
             {
                 self.videos.push(video);
             }
@@ -113,10 +115,19 @@ impl PageCache {
         current: &View,
         feed: &mut FeedPage,
     ) -> Option<usize> {
+        if playlist.is_empty() {
+            self.0.retain(|(key, _)| key != &View::Playlists);
+            if current != &View::Playlists {
+                return None;
+            }
+            let pages = feed.pages.max(1);
+            *feed = FeedPage::default();
+            return Some(pages);
+        }
         let view = View::Playlist(playlist.to_owned());
         self.0
             .retain(|(key, _)| key != &view && key != &View::Playlists);
-        if current != &view {
+        if current != &view && current != &View::Playlists {
             return None;
         }
         let pages = feed.pages.max(1);
@@ -319,8 +330,20 @@ mod tests {
         let mut cache = PageCache::default();
         for (view, id) in [
             (View::Home, "home"),
-            (View::Search("first query".into()), "first"),
-            (View::Search("second query".into()), "second"),
+            (
+                View::Search {
+                    query: "first query".into(),
+                    filter: Default::default(),
+                },
+                "first",
+            ),
+            (
+                View::Search {
+                    query: "second query".into(),
+                    filter: Default::default(),
+                },
+                "second",
+            ),
         ] {
             let mut feed = FeedPage::default();
             feed.append(&view, page(&[id], None));
@@ -329,12 +352,22 @@ mod tests {
         assert_eq!(cache.get(&View::Home).unwrap().videos[0].id, "home");
         assert_eq!(
             cache
-                .get(&View::Search("first query".into()))
+                .get(&View::Search {
+                    query: "first query".into(),
+                    filter: Default::default(),
+                })
                 .unwrap()
                 .videos[0]
                 .id,
             "first"
         );
-        assert!(cache.get(&View::Search("unknown query".into())).is_none());
+        assert!(
+            cache
+                .get(&View::Search {
+                    query: "unknown query".into(),
+                    filter: Default::default(),
+                })
+                .is_none()
+        );
     }
 }

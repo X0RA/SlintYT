@@ -1,0 +1,20 @@
+import { Palette } from "std-widgets.slint";
+import { Theme, Accents } from "../theme.slint";
+// Applies Settings → Interface → Appearance and Accent color to `Theme` and
+// the std-widgets `Palette`. `mode` is 0 Dark, 1 Light, 2 System. The system
+// scheme is read once at start, before the palette is overridden.
+export component ThemeSync {
+    in property <int> mode: 0;
+    in property <int> accent: 0;
+    width: 0px; height: 0px;
+    private property <ColorScheme> system-scheme: ColorScheme.unknown;
+    private property <int> key: root.mode * 16 + root.accent;
+    function apply() {
+        let light = root.mode == 1 || (root.mode == 2 && root.system-scheme == ColorScheme.light);
+        Theme.light = light;
+        Palette.color-scheme = light ? ColorScheme.light : ColorScheme.dark;
+        Theme.accent = root.accent >= 0 && root.accent < Accents.colors.length ? Accents.colors[root.accent] : Accents.colors[0];
+    }
+    init => { root.system-scheme = Palette.color-scheme; root.apply(); }
+    changed key => { root.apply(); }
+}

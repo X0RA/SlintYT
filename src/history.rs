@@ -251,6 +251,18 @@ impl HistoryStore {
         Ok(Some(history))
     }
 
+    /// Removes this account's history cache, including a legacy copy.
+    pub fn clear(&self) -> Result<()> {
+        for root in std::iter::once(&self.root).chain(self.legacy_root.as_ref()) {
+            match fs::remove_file(root.join(self.account.filename())) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+
     pub fn save(&self, history: &HistoryCache) -> Result<()> {
         let mut dirs = DirBuilder::new();
         dirs.recursive(true);

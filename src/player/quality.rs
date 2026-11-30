@@ -23,6 +23,7 @@ pub struct Quality {
 
 #[derive(Clone, Default)]
 pub struct Catalogue {
+    pub chapters: Vec<Chapter>,
     pub options: Vec<Quality>,
     pub note: String,
     pub subtitles: Vec<subtitles::Track>,
@@ -81,8 +82,93 @@ impl Format {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct Chapter {
+    pub title: String,
+    pub start: f32,
+    pub end: f32,
+}
+
+#[derive(Deserialize)]
+struct RawChapter {
+    title: Option<String>,
+    start_time: Option<f32>,
+    end_time: Option<f32>,
+}
+
+fn description_chapters(description: &str, duration: f32) -> Vec<Chapter> {
+    let mut chapters: Vec<Chapter> = Vec::new();
+    for line in description.lines().map(str::trim) {
+        let Some((stamp, title)) = line.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let Some(start) = crate::comment_timestamps::seconds(stamp.trim_end_matches(':')) else {
+            continue;
+        };
+        let start = start as f32;
+        let title =
+            title.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '-' | '–' | '—'));
+        if title.is_empty() {
+            continue;
+        }
+        if start >= duration
+            || chapters
+                .last()
+                .map_or(start > 15., |last| start <= last.start)
+        {
+            return Vec::new();
+        }
+        if let Some(last) = chapters.last_mut() {
+            last.end = start;
+        }
+        chapters.push(Chapter {
+            start,
+            end: duration,
+            title: title.into(),
+        });
+    }
+    if chapters.len() < 2 {
+        chapters.clear();
+    }
+    chapters
+}
+
+fn chapters(info: &Info) -> Vec<Chapter> {
+    let mut rows: Vec<_> = info
+        .chapters
+        .iter()
+        .filter_map(|raw| {
+            let title = raw.title.as_ref()?.trim();
+            let start = raw.start_time?;
+            let end = raw.end_time.or(info.duration)?;
+            (start >= 0. && end > start && !title.is_empty()).then(|| Chapter {
+                start,
+                end,
+                title: title.into(),
+            })
+        })
+        .collect();
+    rows.sort_by(|a, b| a.start.total_cmp(&b.start));
+    if rows.is_empty() {
+        return description_chapters(
+            info.description.as_deref().unwrap_or_default(),
+            info.duration.unwrap_or(f32::MAX),
+        );
+    }
+    rows
+}
+
+// yt-dlp can explicitly serialize chapters as null.
+fn nullable_chapters<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<RawChapter>, D::Error> {
+    Ok(Option::<Vec<RawChapter>>::deserialize(d)?.unwrap_or_default())
+}
+
 #[derive(Deserialize)]
 struct Info {
+    #[serde(default, deserialize_with = "nullable_chapters")]
+    chapters: Vec<RawChapter>,
+    description: Option<String>,
+    duration: Option<f32>,
     #[serde(default)]
     formats: Vec<Format>,
     #[serde(default)]
@@ -263,6 +349,7 @@ fn parse_with(bytes: &[u8], twitch: bool) -> Result<Catalogue> {
         bail!("No video quality options were returned.");
     }
     Ok(Catalogue {
+        chapters: chapters(&info),
         options,
         note: String::new(),
         subtitles: if twitch {
@@ -403,6 +490,24 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn chapter_sources_and_boundaries() {
+        let info: Info = serde_json::from_str(r#"{"chapters":[{"title":"Native","start_time":0,"end_time":40}],"description":"0:00 Intro\n0:20 Topic"}"#).unwrap();
+        assert_eq!(chapters(&info)[0].title, "Native");
+        let info: Info = serde_json::from_str(r#"{"chapters":null,"duration":200,"description":"Description\n0:12 Intro\n1:23 - Topic"}"#).unwrap();
+        let rows = chapters(&info);
+        assert_eq!((rows[0].start, rows[0].end, rows[1].end), (12., 83., 200.));
+        assert_eq!(rows[1].title, "Topic");
+        for invalid in [
+            "0:00 Alone",
+            "0:16 Late\n1:00 Next",
+            "0:00 A\n1:20 B\n0:50 C",
+            "0:00 A\n0:00 B",
+        ] {
+            assert!(description_chapters(invalid, 200.).is_empty());
+        }
+    }
+
     fn media(url: &str) -> Media {
         Media {
             streams: vec![url.into()],

@@ -1,0 +1,41 @@
+import { Button, Palette } from "std-widgets.slint";
+import { SearchSuggestions } from "../components/search-suggestions.slint";
+import { AppState } from "../state.slint";
+export { AppState, BrowserProfile, VideoData, FeedSection, CommentData, Breadcrumb, LinkData, BlockedChannelData } from "../state.slint";
+
+export component AppWindow inherits Window {
+    title: "Search suggestions preview";
+    width: 680px; height: 520px; background: #0e0e10;
+    in-out property <string> picked-query: "Click any row";
+
+    init => {
+        Palette.color-scheme = ColorScheme.dark;
+        AppState.search-recent-items = ["slint rust tutorial", "libmpv opengl rendering", "northernlion slay the spire"];
+        AppState.search-suggestion-items = ["slint ui desktop app", "slint 1.18 release", "slint vs egui benchmark"];
+    }
+
+    VerticalLayout {
+        padding: 24px; spacing: 16px; alignment: start;
+        HorizontalLayout { spacing: 8px;
+            Button { text: "Both"; clicked => {
+                AppState.search-recent-items = ["slint rust tutorial", "libmpv opengl"];
+                AppState.search-suggestion-items = ["slint ui desktop app", "slint 1.18 release"];
+            } }
+            Button { text: "Recents only"; clicked => {
+                AppState.search-recent-items = ["slint rust tutorial", "libmpv opengl"];
+                AppState.search-suggestion-items = [];
+            } }
+            Button { text: "Suggestions only"; clicked => {
+                AppState.search-recent-items = [];
+                AppState.search-suggestion-items = ["rust async streams", "rust tokio select"];
+            } }
+        }
+        Text { text: root.picked-query; color: #a1a1aa; font-size: 13px; }
+        SearchSuggestions {
+            width: 560px;
+            picked(q) => { root.picked-query = "Picked: " + q; }
+            remove-recent(q) => { root.picked-query = "Removed recent: " + q; }
+            clear-recent => { AppState.search-recent-items = []; root.picked-query = "Cleared recents"; }
+        }
+    }
+}

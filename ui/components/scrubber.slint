@@ -1,6 +1,9 @@
+import { ChapterData, TimelineSegment } from "../state.slint";
 import { Theme } from "../theme.slint";
 // Thin seek/volume track: played fill, optional buffered fill, and a knob. Click or drag to set.
 export component Scrubber inherits Rectangle {
+    in property <[ChapterData]> chapters;
+    in property <[TimelineSegment]> segments;
     in property <float> value;
     in property <float> maximum: 1;
     in property <float> buffered: 0;
@@ -35,6 +38,18 @@ export component Scrubber inherits Rectangle {
     }
     if root.buffered > 0 : Rectangle { x: 0px; y: round((parent.height - self.height) / 2 / 1px) * 1px; width: round(parent.width * root.ratio(root.buffered) / 1px) * 1px; height: root.bar; border-radius: self.height / 2; background: #ffffff61; }
     Rectangle { x: 0px; y: round((parent.height - self.height) / 2 / 1px) * 1px; width: round(parent.width * root.ratio(root.shown) / 1px) * 1px; height: root.bar; border-radius: self.height / 2; background: root.fill; }
+    for segment in root.segments : Rectangle {
+        x: root.width * root.ratio(segment.start);
+        y: round((root.height - root.bar) / 2 / 1px) * 1px;
+        width: root.width * max(0, root.ratio(segment.end) - root.ratio(segment.start));
+        height: root.bar; background: segment.color;
+    }
+    for chapter in root.chapters : Rectangle {
+        visible: chapter.start > 0 && chapter.start < root.maximum;
+        x: max(0px, root.width * root.ratio(chapter.start) - 1px);
+        y: round((root.height - root.bar) / 2 / 1px) * 1px;
+        width: 2px; height: root.bar; background: #19191ee6;
+    }
     if root.knob-always || root.active : Rectangle {
         x: round((parent.width * root.ratio(root.shown) - self.width / 2) / 1px) * 1px; y: round((parent.height - self.height) / 2 / 1px) * 1px;
         width: root.active ? 14px : 12px; height: self.width; border-radius: self.width / 2; background: white;

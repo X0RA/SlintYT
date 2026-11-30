@@ -1,6 +1,9 @@
+import { SponsorBlockSettings } from "../components/sponsorblock-settings.slint";
 import { BookmarksSettings } from "../components/bookmarks-settings.slint";
+import { FeedFiltersSettings } from "../components/feed-filters-settings.slint";
 import { ScrollView } from "std-widgets.slint";
-import { Theme } from "../theme.slint";
+import { Theme, Accents } from "../theme.slint";
+import { PillInput } from "../components/pill-input.slint";
 import { ActionButton } from "../components/action-button.slint";
 import { Choice } from "../components/choice.slint";
 import { AppState } from "../state.slint";
@@ -13,39 +16,62 @@ component Switch inherits Rectangle {
     function toggle() { root.checked = !root.checked; root.toggled(root.checked); }
     width: 52px; height: 44px;
     accessible-role: checkbox; accessible-label: root.label; accessible-checked: root.checked; accessible-action-default => { root.toggle(); }
-    Rectangle { width: 40px; height: 24px; border-radius: 12px; background: root.checked ? Theme.accent : #2e2e35;
+    Rectangle { width: 40px; height: 24px; border-radius: 12px; background: root.checked ? Theme.accent : Theme.track;
         animate background { duration: 150ms; }
         Rectangle { x: root.checked ? 19px : 3px; y: 3px; width: 18px; height: 18px; background: white; border-radius: 9px; animate x { duration: 150ms; } }
     }
     TouchArea { mouse-cursor: pointer; clicked => { root.toggle(); } }
 }
 // One setting: label and explanation on the left, a control on the right.
-// kind 0 = choice, 1 = switch, 3 = action button, 4 = unavailable.
+// kind 0 = choice, 1 = switch, 2 = text field, 3 = action button,
+// 4 = unavailable, 5 = accent swatches. `note` adds a highlighted line, such
+// as a restart notice, under the explanation.
 component SettingRow inherits Rectangle {
     in property <string> label;
     in property <string> help;
+    in property <string> note;
     in property <int> kind: 0;
     in property <[string]> options;
     in property <string> action;
+    in property <string> placeholder;
     in property <bool> first: false;
     in-out property <bool> checked: false;
     in-out property <int> current-index: 0;
+    in-out property <string> value;
     callback selected(int);
     callback toggled(bool);
     callback activated();
+    callback submitted(string);
     min-height: layout.preferred-height;
-    if !root.first : Rectangle { x: 0px; y: 0px; width: parent.width; height: 1px; background: #1f1f24; }
+    if !root.first : Rectangle { x: 0px; y: 0px; width: parent.width; height: 1px; background: Theme.line; }
     layout := HorizontalLayout {
         padding-left: 18px; padding-right: 18px; padding-top: 14px; padding-bottom: 14px; spacing: 24px;
         cross-axis-alignment: center;
         VerticalLayout { horizontal-stretch: 1; alignment: center; spacing: 3px;
             Text { text: root.label; color: Theme.text; font-size: 14px; font-weight: 500; }
             Text { text: root.help; color: Theme.subtle; font-size: 13px; wrap: word-wrap; }
+            if root.note != "" : Text { text: root.note; color: Theme.note-fg; font-size: 13px; font-weight: 500; wrap: word-wrap; }
         }
         if root.kind == 4 : Text { text: "Unavailable"; color: Theme.subtle; font-size: 13px; }
         if root.kind == 0 : Choice { options: root.options; label: root.label; current-index <=> root.current-index; selected(index) => { root.selected(index); } }
         if root.kind == 1 : Switch { label: root.label; checked <=> root.checked; toggled(value) => { root.toggled(value); } }
+        if root.kind == 2 : HorizontalLayout { spacing: 8px; horizontal-stretch: 1; max-width: 360px;
+            PillInput { horizontal-stretch: 1; placeholder: root.placeholder; text <=> root.value; accepted(text) => { root.submitted(text); } }
+            ActionButton { height: 40px; text: root.action; outlined: true; clicked => { root.submitted(root.value); } }
+        }
         if root.kind == 3 : ActionButton { height: 40px; text: root.action; outlined: true; clicked => { root.activated(); } }
+        if root.kind == 5 : HorizontalLayout { spacing: 8px; alignment: end;
+            for swatch[index] in Accents.colors : Rectangle {
+                width: 28px; height: 28px; border-radius: 14px;
+                background: swatch;
+                border-width: index == root.current-index ? 3px : 0px;
+                border-color: Theme.strong;
+                accessible-role: radio-button; accessible-label: Accents.names[index]; accessible-checked: index == root.current-index;
+                accessible-action-default => { root.current-index = index; root.selected(index); }
+                swatch-touch := TouchArea { mouse-cursor: pointer; clicked => { root.current-index = index; root.selected(index); } }
+                if swatch-touch.has-hover && index != root.current-index : Rectangle { border-radius: 14px; border-width: 2px; border-color: Theme.border-strong; }
+            }
+        }
     }
 }
 component SettingSection inherits VerticalLayout {
@@ -55,7 +81,7 @@ component SettingSection inherits VerticalLayout {
     Text { text: root.title; color: Theme.text; font-size: 15px; font-weight: 600; }
     Text { text: root.help; color: Theme.subtle; font-size: 13px; }
     Rectangle { height: 14px; }
-    Rectangle { background: Theme.surface; border-width: 1px; border-color: #1e1e23; border-radius: 14px;
+    Rectangle { background: Theme.surface; border-width: 1px; border-color: Theme.line; border-radius: 14px;
         VerticalLayout { padding: 1px; spacing: 0px; @children }
     }
 }
@@ -81,9 +107,9 @@ export component SettingsPage inherits Rectangle {
     // Updates follows the optional yt-dlp section, and About comes last.
     private property <int> updates-index: AppState.managed-tools ? 11 : 10;
     private property <string> version-label: AppState.app-version == "" ? "development build" : AppState.app-version;
-    private property <int> section: root.at-end && root.picked >= 0 ? root.picked : root.scrolled >= about.y ? root.updates-index + 1 : root.scrolled >= updates.y ? root.updates-index : AppState.managed-tools && root.scrolled >= tools.y ? 10 : root.scrolled >= storage.y ? 9 : root.scrolled >= account.y ? 8 : root.scrolled >= twitch.y ? 7 : root.scrolled >= bookmarks.y ? 6 : root.scrolled >= feed.y ? 5 : root.scrolled >= watch.y ? 4 : root.scrolled >= interface.y ? 3 : root.scrolled >= engine.y ? 2 : root.scrolled >= previews.y ? 1 : 0;
+    private property <int> section: root.at-end && root.picked >= 0 ? root.picked : root.scrolled >= sponsor.y ? root.updates-index + 2 : root.scrolled >= about.y ? root.updates-index + 1 : root.scrolled >= updates.y ? root.updates-index : AppState.managed-tools && root.scrolled >= tools.y ? 10 : root.scrolled >= storage.y ? 9 : root.scrolled >= account.y ? 8 : root.scrolled >= twitch.y ? 7 : root.scrolled >= bookmarks.y ? 6 : root.scrolled >= feed.y ? 5 : root.scrolled >= watch.y ? 4 : root.scrolled >= interface.y ? 3 : root.scrolled >= engine.y ? 2 : root.scrolled >= previews.y ? 1 : 0;
     function jump(index: int) {
-        let target = index == 0 ? playback.y : index == 1 ? previews.y : index == 2 ? engine.y : index == 3 ? interface.y : index == 4 ? watch.y : index == 5 ? feed.y : index == 6 ? bookmarks.y : index == 7 ? twitch.y : index == 8 ? account.y : index == 9 ? storage.y : index == 10 && AppState.managed-tools ? tools.y : index == root.updates-index ? updates.y : about.y;
+        let target = index == 0 ? playback.y : index == 1 ? previews.y : index == 2 ? engine.y : index == 3 ? interface.y : index == 4 ? watch.y : index == 5 ? feed.y : index == 6 ? bookmarks.y : index == 7 ? twitch.y : index == 8 ? account.y : index == 9 ? storage.y : index == 10 && AppState.managed-tools ? tools.y : index == root.updates-index ? updates.y : index == root.updates-index + 1 ? about.y : sponsor.y;
         root.picked = index;
         sections.content-y = -min(target, max(0px, sections.content-height - sections.visible-height));
     }
@@ -93,7 +119,7 @@ export component SettingsPage inherits Rectangle {
         HorizontalLayout {
         spacing: root.narrow ? 16px : 48px;
         VerticalLayout { width: root.narrow ? 120px : 180px; alignment: start; spacing: 2px;
-            for name[index] in AppState.managed-tools ? ["Playback", "Timeline previews", "Video engine", "Interface", "Watch status", "Feed", "Bookmarks", "Twitch", "Account", "Storage", "yt-dlp", "Updates", "About"] : ["Playback", "Timeline previews", "Video engine", "Interface", "Watch status", "Feed", "Bookmarks", "Twitch", "Account", "Storage", "Updates", "About"] : SectionLink {
+            for name[index] in AppState.managed-tools ? ["Playback", "Timeline previews", "Video engine", "Interface", "Watch status", "Feed", "Bookmarks", "Twitch", "Account", "Storage", "yt-dlp", "Updates", "About", "SponsorBlock"] : ["Playback", "Timeline previews", "Video engine", "Interface", "Watch status", "Feed", "Bookmarks", "Twitch", "Account", "Storage", "Updates", "About", "SponsorBlock"] : SectionLink {
                 text: name; active: root.section == index; clicked => { root.jump(index); }
             }
         }
@@ -111,6 +137,7 @@ export component SettingsPage inherits Rectangle {
                     playback-resume-row := SettingRow { label: "Resume where I left off"; help: "Start from your last position when progress is known."; kind: 1; options: []; action: ""; checked <=> AppState.playback-resume; toggled(value) => { AppState.playback-setting-changed(4, value ? 1 : 0); } }
                     playback-autoplay-row := SettingRow { label: "Autoplay next"; help: "Play the next video in a playlist automatically."; kind: 1; options: []; action: ""; checked <=> AppState.playback-autoplay; toggled(value) => { AppState.playback-setting-changed(5, value ? 1 : 0); } }
                     playback-prefetch-row := SettingRow { label: "Prepare next playlist video"; help: "Look up streams ahead of time. No audio or video is downloaded. Skips shuffle."; kind: 1; options: []; action: ""; checked <=> AppState.playback-prefetch; toggled(value) => { AppState.playback-setting-changed(6, value ? 1 : 0); } }
+                    playback-media-keys-row := SettingRow { label: "Media keys Next and Previous"; help: "What headphone buttons and media keys do. Without chapters, chapter steps seek 10 seconds."; kind: 0; options: ["Seek 10 seconds", "Next / previous video", "Next / previous chapter"]; current-index <=> AppState.playback-media-key-next; selected(index) => { AppState.playback-setting-changed(10, index); } }
                 }
                 if AppState.playback-settings-error != "" : Text { text: AppState.playback-settings-error; color: Theme.accent; wrap: word-wrap; }
                 previews := SettingSection { title: "Timeline previews"; help: "Frames from YouTube and Twitch shown when you hover over the seek bar.";
@@ -119,24 +146,29 @@ export component SettingsPage inherits Rectangle {
                     if AppState.playback-previews && AppState.twitch-enabled : twitch-preview-quality-row := SettingRow { label: "Twitch preview quality"; help: "Every Twitch video has 200 preview frames, so long broadcasts show fewer moments. Low loads the whole timeline in one download of about 250 KB."; kind: 0; options: ["Low · loads fastest", "High · 220×124"]; action: ""; checked: false; current-index <=> AppState.playback-twitch-preview-quality; selected(index) => { AppState.playback-setting-changed(9, index); } }
                 }
                 engine := SettingSection { title: "Video engine"; help: "libmpv decodes and renders into the app’s OpenGL surface.";
-                    SettingRow { first: true; label: "Hardware decoding"; help: "Sets mpv’s hwdec. Auto-safe picks a backend known to work."; kind: 4; }
-                    SettingRow { label: "Stream buffer"; help: "How much video mpv reads ahead. Larger buffers help with bad connections."; kind: 4; }
-                    SettingRow { label: "Load my mpv.conf"; help: "Apply your own mpv configuration on top of these settings."; kind: 4; }
-                    SettingRow { label: "Extra mpv options"; help: "Set on the player at startup, as key=value pairs."; kind: 4; }
-                    SettingRow { label: "mpv log level"; help: "What libmpv writes to the app log."; kind: 4; }
+                    engine-hwdec-row := SettingRow { first: true; label: "Hardware decoding"; help: "Sets mpv’s hwdec. Auto-safe picks a backend known to work."; kind: 0; options: ["Auto-safe", "VA-API", "NVDEC", "Vulkan", "Off"]; current-index <=> AppState.engine-hwdec; selected(index) => { AppState.engine-setting-changed(0, index); } }
+                    engine-buffer-row := SettingRow { label: "Stream buffer"; help: "How much video mpv reads ahead. Larger buffers help with bad connections."; kind: 0; options: ["150 MB", "50 MB", "500 MB"]; current-index <=> AppState.engine-buffer; selected(index) => { AppState.engine-setting-changed(1, index); } }
+                    engine-conf-row := SettingRow { label: "Load my mpv.conf"; help: "Apply your own mpv configuration on top of these settings."; kind: 1; checked <=> AppState.engine-load-conf; toggled(value) => { AppState.engine-setting-changed(2, value ? 1 : 0); } }
+                    engine-options-row := SettingRow { label: "Extra mpv options"; help: "Set on the player at startup, as key=value pairs. vo, ytdl, terminal and load-scripts are ignored."; note: AppState.engine-restart-needed ? "Restart SlintYT to apply your mpv.conf and extra mpv options." : ""; kind: 2; placeholder: "deband=yes sub-font=\"Noto Sans\""; action: "Apply"; value: AppState.engine-extra-options; submitted(text) => { AppState.engine-extra-options-changed(text); } }
+                    engine-log-row := SettingRow { label: "mpv log level"; help: "What libmpv writes to the app log. Links are left out."; kind: 0; options: ["Warnings", "Errors", "Info", "Debug"]; current-index <=> AppState.engine-log-level; selected(index) => { AppState.engine-setting-changed(3, index); } }
                 }
                 interface := SettingSection { title: "Interface"; help: "How the window looks and behaves.";
-                    SettingRow { first: true; label: "Interface scale"; help: "Overrides the display’s scale factor."; kind: 4; }
-                    SettingRow { label: "Hide player controls after"; help: "Time without mouse movement before the controls fade."; kind: 4; }
+                    interface-scale-row := SettingRow { first: true; label: "Interface scale"; help: "Overrides the display’s scale factor."; note: AppState.interface-scale != AppState.interface-scale-startup ? "Restart SlintYT to apply the new scale." : ""; kind: 0; options: ["Display default", "100%", "125%", "150%", "200%"]; current-index <=> AppState.interface-scale; selected(index) => { AppState.interface-setting-changed(0, index); } }
+                    interface-controls-row := SettingRow { label: "Hide player controls after"; help: "Time without mouse movement before the controls fade."; kind: 0; options: ["3 seconds", "2 seconds", "5 seconds", "Never"]; current-index <=> AppState.interface-controls-hide; selected(index) => { AppState.interface-setting-changed(1, index); } }
+                    interface-appearance-row := SettingRow { label: "Appearance"; help: "System follows your desktop’s light or dark setting when the app starts."; kind: 0; options: ["Dark", "Light", "System"]; current-index <=> AppState.theme-mode; selected(index) => { AppState.interface-setting-changed(2, index); } }
+                    interface-accent-row := SettingRow { label: "Accent color"; help: Accents.names[AppState.accent-index] + " highlights buttons, switches and progress."; kind: 5; current-index <=> AppState.accent-index; selected(index) => { AppState.interface-setting-changed(3, index); } }
                 }
                 watch := SettingSection { title: "Watch status"; help: "How videos get marked as watched.";
-                    SettingRow { first: true; label: "Mark as watched after"; help: "How much of a video you need to see before it counts."; kind: 4; }
-                    SettingRow { label: "Sync progress to YouTube"; help: "Report playback to your YouTube history so other devices stay in step."; kind: 4; }
-                    SettingRow { label: "Hide watched videos"; help: "Leave watched videos out of Home and Subscriptions."; kind: 4; }
+                    watch-threshold-row := SettingRow { first: true; label: "Mark as watched after"; help: "How much of a video you need to see before it counts."; kind: 0; options: ["90%", "50%", "75%", "100%"]; current-index <=> AppState.watch-threshold; selected(index) => { AppState.watch-setting-changed(0, index); } }
+                    watch-sync-row := SettingRow { label: "Sync progress to YouTube"; help: "Report playback to your YouTube history so other devices stay in step."; kind: 1; checked <=> AppState.sync-progress; toggled(value) => { AppState.watch-setting-changed(1, value ? 1 : 0); } }
+                    watch-hide-row := SettingRow { label: "Hide watched videos"; help: "Leave watched videos out of Home and Subscriptions."; kind: 1; checked <=> AppState.hide-watched; toggled(value) => { AppState.watch-setting-changed(2, value ? 1 : 0); } }
                 }
-                feed := SettingSection { title: "Feed"; help: "What shows up in Home and Subscriptions.";
-                    SettingRow { first: true; label: "Hide Shorts"; help: "Hide Shorts in feeds. History keeps them in collapsed daily sections."; kind: 1; options: []; action: ""; checked <=> AppState.hide-shorts; toggled(value) => { AppState.hide-shorts-changed(value); } }
-                    SettingRow { label: "Hide live streams and premieres"; help: "Only show videos that are ready to watch."; kind: 4; }
+                feed := VerticalLayout { spacing: 14px;
+                    SettingSection { title: "Feed"; help: "What shows up in Home and Subscriptions.";
+                        SettingRow { first: true; label: "Hide Shorts"; help: "Hide Shorts in feeds. History keeps them in collapsed daily sections."; kind: 1; options: []; action: ""; checked <=> AppState.hide-shorts; toggled(value) => { AppState.hide-shorts-changed(value); } }
+                        feed-live-row := SettingRow { label: "Hide live streams and premieres"; help: "Only show videos that are ready to watch."; kind: 1; checked <=> AppState.hide-live; toggled(value) => { AppState.hide-live-changed(value); } }
+                    }
+                    FeedFiltersSettings {}
                 }
                 bookmarks := VerticalLayout { spacing: 14px;
                     Text { text: "Bookmarks"; color: Theme.text; font-size: 15px; font-weight: 600; }
@@ -144,14 +176,15 @@ export component SettingsPage inherits Rectangle {
                 }
                 twitch := SettingSection { title: "Twitch"; help: "Browse Twitch from inside the app.";
                     twitch-row := SettingRow { first: true; label: "Show Twitch"; help: "Add a Twitch page to the navigation."; kind: 1; options: []; action: ""; checked <=> AppState.twitch-enabled; toggled(value) => { AppState.set-twitch-enabled(value); } }
+                    twitch-emotes-row := SettingRow { label: "Third-party emotes"; help: "Show 7TV, BetterTTV, and FrankerFaceZ emotes in Twitch chat."; kind: 1; options: []; action: ""; checked <=> AppState.twitch-third-party-emotes; toggled(value) => { AppState.set-twitch-third-party-emotes(value); } }
                 }
                 account := SettingSection { title: "Account"; help: "Your YouTube session is borrowed from a browser profile.";
                     SettingRow { first: true; label: "Browser profile"; help: AppState.account-label == "" ? "Not connected" : AppState.account-label; kind: 3; options: ["Change browser"]; action: "Change browser"; checked: false; activated => { AppState.change-browser(); } }
-                    SettingRow { label: "Refresh on launch"; help: "Reload your feed and history each time the app opens."; kind: 4; }
+                    account-refresh-row := SettingRow { label: "Refresh on launch"; help: "Reload your feed each time the app opens. Off shows the saved feed until you refresh."; kind: 1; checked <=> AppState.refresh-on-launch; toggled(value) => { AppState.refresh-on-launch-changed(value); } }
                 }
                 storage := SettingSection { title: "Storage"; help: "Data kept on this computer.";
-                    SettingRow { first: true; label: "Thumbnail cache"; help: "Saved images that make pages load faster."; kind: 4; }
-                    SettingRow { label: "Watch progress"; help: "Local positions for resuming videos."; kind: 4; }
+                    storage-thumbnails-row := SettingRow { first: true; label: "Thumbnail cache"; help: "Saved images that make pages load faster."; kind: 3; action: "Clear cache"; activated => { AppState.clear-thumbnail-cache(); } }
+                    storage-progress-row := SettingRow { label: "Watch progress"; help: "Local positions for resuming videos and the saved watch history. Twitch bookmarks and follows are kept."; kind: 3; action: "Clear progress"; activated => { AppState.clear-watch-progress(); } }
                     data-folder-row := SettingRow { label: "App data folder"; help: "Config, history cache, and logs."; kind: 3; options: ["Open folder"]; action: "Open folder"; checked: false; activated => { root.open-data-folder(); } }
                 }
                 tools := VerticalLayout {
@@ -178,6 +211,12 @@ export component SettingsPage inherits Rectangle {
                 }
                 about := SettingSection { title: "About"; help: "Version details for bug reports.";
                     SettingRow { first: true; label: "SlintYT " + root.version-label; help: "Rust · Slint 1.18 · libmpv"; kind: 3; options: ["Copy debug info"]; action: "Copy debug info"; checked: false; activated => { AppState.clipboard-text = "SlintYT " + root.version-label + " · Rust · Slint 1.18 · libmpv"; AppState.clipboard-serial += 1; AppState.toast = "Debug info copied"; } }
+                }
+                sponsor := SettingSection { title: "SponsorBlock"; help: "Use community-submitted segments on YouTube videos.";
+                    SponsorBlockSettings {
+                        active: AppState.sponsorblock-enabled; actions: AppState.sponsorblock-actions;
+                        change(i, v) => { AppState.sponsorblock-change(i, v); }
+                    }
                 }
             }
         }

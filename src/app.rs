@@ -17,8 +17,12 @@ use tokio::sync::{mpsc, watch};
 
 mod actions;
 mod avatars;
+mod blocklist;
 mod bookmarks;
 mod folders;
+mod open;
+mod search_recent;
+mod settings;
 mod shorts;
 mod twitch;
 mod twitch_chat;
@@ -29,7 +33,8 @@ enum Command {
         to: Arc<Session>,
         adopted: tokio::sync::oneshot::Sender<bool>,
     },
-    Start,
+    /// Carries a link from the command line, opened once connected.
+    Start(Option<crate::url_open::Target>),
     Scan,
     ConnectIndex(usize, i32),
     ConnectSaved(usize),
@@ -64,9 +69,19 @@ enum Command {
         more: bool,
         epoch: u64,
     },
+    /// Settings → Storage: drop the in-memory thumbnails.
+    ClearThumbnails,
+    /// Settings → Storage: forget the loaded videos' watch progress.
+    ClearWatchProgress,
+    /// The watched threshold changed, so loaded videos are labelled again.
+    Reannotate,
 }
 
-pub fn wire(app: &AppWindow) -> (tokio::runtime::Runtime, Arc<crate::player::Playback>) {
+/// `initial` is a link from the command line, opened once connected.
+pub fn wire(
+    app: &AppWindow,
+    initial: Option<crate::url_open::Target>,
+) -> (tokio::runtime::Runtime, Arc<crate::player::Playback>) {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -80,11 +95,14 @@ pub fn wire(app: &AppWindow) -> (tokio::runtime::Runtime, Arc<crate::player::Pla
     let session_slot = Arc::new(std::sync::RwLock::new(None));
     avatars::wire(app, runtime.handle().clone());
     folders::wire(app, runtime.handle().clone());
+    let shared_blocklist = blocklist::wire(app);
+    let search_state = search_recent::wire(app, runtime.handle().clone(), session_slot.clone());
     actions::wire(
         app,
         runtime.handle().clone(),
         session_slot.clone(),
         sender.clone(),
+        shared_blocklist.clone(),
     );
     bookmarks::wire(
         app,
@@ -95,6 +113,13 @@ pub fn wire(app: &AppWindow) -> (tokio::runtime::Runtime, Arc<crate::player::Pla
     );
     twitch::wire(app, runtime.handle().clone());
     twitch_chat::wire(app, runtime.handle().clone());
+    settings::wire(
+        app,
+        runtime.handle().clone(),
+        player.clone(),
+        sender.clone(),
+        session_slot.clone(),
+    );
     let ui = app.global::<AppState>();
     if let Ok(settings) = Store::new().and_then(|s| s.load_settings()) {
         ui.set_hide_shorts(!settings.show_shorts);
@@ -305,9 +330,22 @@ pub fn wire(app: &AppWindow) -> (tokio::runtime::Runtime, Arc<crate::player::Pla
     });
     let (send, weak) = (sender.clone(), app.as_weak());
     let epoch = generation.clone();
+    let search_rec = search_state.clone();
+    let (link_player, link_sessions, link_runtime) = (
+        player.clone(),
+        session_slot.clone(),
+        runtime.handle().clone(),
+    );
     ui.on_search(move |query| {
         let query = query.trim();
         if query.is_empty() {
+            return;
+        }
+        // A pasted link opens directly instead of being searched for.
+        if let Some(target) = crate::url_open::parse(query) {
+            if let Some(app) = weak.upgrade() {
+                open::open(&app, &link_player, &link_sessions, &link_runtime, target);
+            }
             return;
         }
         if query.chars().count() > 500 {
@@ -317,7 +355,98 @@ pub fn wire(app: &AppWindow) -> (tokio::runtime::Runtime, Arc<crate::player::Pla
             }
             return;
         }
-        navigate(&weak, &send, &epoch, View::Search(query.to_owned()));
+        let filter = if let Some(app) = weak.upgrade() {
+            search_rec.record(&app, query);
+            let ui = app.global::<AppState>();
+            youtube::SearchFilterSpec {
+                sort: ui.get_search_sort().clamp(0, 3) as u8,
+                date: ui.get_search_date().clamp(0, 5) as u8,
+                duration: ui.get_search_duration().clamp(0, 3) as u8,
+                kind: ui.get_search_type().clamp(0, 3) as u8,
+            }
+        } else {
+            youtube::SearchFilterSpec::default()
+        };
+        navigate(
+            &weak,
+            &send,
+            &epoch,
+            View::Search {
+                query: query.to_owned(),
+                filter,
+            },
+        );
+    });
+    let weak = app.as_weak();
+    ui.on_search_filters_changed(move || {
+        if let Some(app) = weak.upgrade() {
+            let ui = app.global::<AppState>();
+            if ui.get_view_kind() == 2 && !ui.get_search_text().trim().is_empty() {
+                ui.invoke_search(ui.get_search_text());
+            }
+        }
+    });
+    let weak = app.as_weak();
+    ui.on_search_filters_reset(move || {
+        if let Some(app) = weak.upgrade() {
+            let ui = app.global::<AppState>();
+            ui.set_search_sort(0);
+            ui.set_search_date(0);
+            ui.set_search_duration(0);
+            ui.set_search_type(0);
+            if ui.get_view_kind() == 2 && !ui.get_search_text().trim().is_empty() {
+                ui.invoke_search(ui.get_search_text());
+            }
+        }
+    });
+    let weak = app.as_weak();
+    ui.on_open_card_menu(move |video, x, y| {
+        if let Some(app) = weak.upgrade() {
+            let ui = app.global::<AppState>();
+            let is_twitch = video.id.starts_with("twitch:");
+            ui.set_card_menu_video(video);
+            ui.set_card_menu_x(x);
+            ui.set_card_menu_y(y);
+            ui.set_card_menu_twitch(is_twitch);
+            ui.set_card_menu_open(true);
+        }
+    });
+    let weak = app.as_weak();
+    ui.on_history_filter_changed(move |text| {
+        if let Some(app) = weak.upgrade() {
+            let ui = app.global::<AppState>();
+            ui.set_history_filter(text);
+            reflow(&app, ui.get_feed_columns());
+        }
+    });
+    let (send, weak, epoch) = (sender.clone(), app.as_weak(), generation.clone());
+    ui.on_history_search_submit(move |query| {
+        let query = query.trim();
+        if query.is_empty() {
+            if let Some(app) = weak.upgrade() {
+                app.global::<AppState>().invoke_history_search_clear();
+            }
+            return;
+        }
+        if let Some(app) = weak.upgrade() {
+            app.global::<AppState>()
+                .set_history_remote_query(query.into());
+        }
+        navigate(&weak, &send, &epoch, View::HistorySearch(query.to_owned()));
+    });
+    let (send, weak, epoch) = (sender.clone(), app.as_weak(), generation.clone());
+    ui.on_history_search_clear(move || {
+        if let Some(app) = weak.upgrade() {
+            let ui = app.global::<AppState>();
+            let had_remote = !ui.get_history_remote_query().is_empty();
+            ui.set_history_filter("".into());
+            ui.set_history_remote_query("".into());
+            if had_remote {
+                navigate(&weak, &send, &epoch, View::History);
+            } else {
+                reflow(&app, ui.get_feed_columns());
+            }
+        }
     });
     let (send, weak) = (sender.clone(), app.as_weak());
     let epoch = generation.clone();
@@ -355,20 +484,27 @@ pub fn wire(app: &AppWindow) -> (tokio::runtime::Runtime, Arc<crate::player::Pla
         session_slot,
         cancel,
     ));
-    let _ = sender.send(Command::Start);
+    let _ = sender.send(Command::Start(initial));
     (runtime, player)
 }
 
 fn prepare(app: &AppWindow, view: &View) {
     let state = app.global::<AppState>();
     if state.get_player_open() {
-        state.invoke_player_close();
+        state.invoke_player_minimize();
     }
+    state.set_card_menu_open(false);
     state.set_settings_open(false);
     state.set_twitch_open(false);
     state.set_scroll_reset(state.get_scroll_reset() + 1);
     state.set_sections(ModelRc::default());
     state.set_channel_filter("".into());
+    if !matches!(view, View::History | View::HistorySearch(_)) {
+        state.set_history_filter("".into());
+        state.set_history_remote_query("".into());
+    } else if matches!(view, View::History) {
+        state.set_history_remote_query("".into());
+    }
     if let View::Playlist(id) = view {
         state.set_current_playlist(id.into());
     } else {
@@ -596,6 +732,7 @@ fn publish_watch(weak: &slint::Weak<AppWindow>, session: &Session, videos: &mut 
         let state = app.global::<AppState>();
         state.set_watch_note(note.into());
         let model = state.get_videos();
+        let mut changed = false;
         for (index, mut row) in model.iter().enumerate() {
             if let Some(&(watched, progress)) = flags.get(&(row.id.clone(), row.playlist))
                 && (row.watched != watched || row.watch_progress != progress)
@@ -603,7 +740,11 @@ fn publish_watch(weak: &slint::Weak<AppWindow>, session: &Session, videos: &mut 
                 row.watched = watched;
                 row.watch_progress = progress;
                 model.set_row_data(index, row);
+                changed = true;
             }
+        }
+        if changed && state.get_hide_watched() {
+            reflow(&app, state.get_feed_columns());
         }
     });
 }
@@ -742,6 +883,10 @@ async fn worker(
     session_slot: actions::SessionSlot,
     mut cancel: tokio::sync::watch::Receiver<u64>,
 ) {
+    let mut initial = None;
+    // Settings → Account → Refresh on launch only affects the first feed.
+    let mut launching = true;
+    let mut cached_only = false;
     let mut profiles = Vec::<Selection>::new();
     let mut saved_profiles = Vec::<Selection>::new();
     let mut last_attempt: Option<Selection> = None;
@@ -824,7 +969,8 @@ async fn worker(
                 continue;
             }
 
-            Command::Start => match Store::new().and_then(|store| {
+            Command::Start(link) => match Store::new().and_then(|store| {
+                initial = link;
                 let settings = store.load_settings()?;
                 saved_profiles = publish_saved_profiles(&weak, &settings);
                 let missing = settings
@@ -884,6 +1030,26 @@ async fn worker(
                     {
                         saved_profiles = publish_saved_profiles(&weak, &settings);
                     }
+                }
+                continue;
+            }
+            Command::ClearThumbnails => {
+                images.clear();
+                continue;
+            }
+            Command::ClearWatchProgress => {
+                pages.clear();
+                for video in &mut feed.videos {
+                    video.watch_progress = None;
+                }
+                if let Some(session) = session.as_ref() {
+                    publish_watch(&weak, session, &mut feed.videos);
+                }
+                continue;
+            }
+            Command::Reannotate => {
+                if let Some(session) = session.as_ref() {
+                    publish_watch(&weak, session, &mut feed.videos);
                 }
                 continue;
             }
@@ -1303,8 +1469,25 @@ async fn worker(
                         .await
                         .unwrap_or_default();
                     initial_feed = feed.pages == 0;
+                    // With Refresh on launch off, the saved feed is shown as is.
+                    cached_only = std::mem::take(&mut launching)
+                        && feed.pages > 0
+                        && !Store::new()
+                            .and_then(|s| s.load_settings())
+                            .map(|s| s.account.refresh_on_launch)
+                            .unwrap_or(true);
                     load = Some((false, epoch));
                     view_epoch = epoch;
+                    if let Some(target) = initial.take() {
+                        let (player, sessions, runtime) = (
+                            player.clone(),
+                            session_slot.clone(),
+                            tokio::runtime::Handle::current(),
+                        );
+                        update(&weak, move |app| {
+                            open::open(&app, &player, &sessions, &runtime, target);
+                        });
+                    }
                 }
                 result => {
                     let message = match result { Ok(Err(e)) => e.to_string(), _ => "Connecting timed out. Unlock your keyring and check your internet connection, then retry.".into() };
@@ -1347,6 +1530,7 @@ async fn worker(
                 }
             });
             session.annotate(&mut feed.videos);
+            let saved_only = std::mem::take(&mut cached_only);
             let foreground = feed.pages == 0 || append;
             publish_feed(
                 &weak,
@@ -1354,7 +1538,7 @@ async fn worker(
                 &images,
                 &generation,
                 epoch,
-                (foreground, !foreground),
+                (foreground, !foreground && !saved_only),
                 session.watch_note(),
             );
             thumbnails(
@@ -1364,6 +1548,9 @@ async fn worker(
                 epoch,
                 images.clone(),
             );
+            if saved_only {
+                continue;
+            }
             let (session, view, warm_images) =
                 (session.clone(), current_view.clone(), images.clone());
             let warm = initial_feed;
@@ -1833,22 +2020,69 @@ pub(crate) fn tone(name: &str) -> slint::Color {
 
 pub(crate) fn reflow(app: &AppWindow, columns: i32) {
     let state = app.global::<AppState>();
+    let blocklist = blocklist::Blocklist {
+        channels: state
+            .get_blocked_channels()
+            .iter()
+            .map(|c| crate::config::BlockedChannel {
+                id: c.id.to_string(),
+                name: c.name.to_string(),
+            })
+            .collect(),
+        keywords: state
+            .get_blocked_keywords()
+            .iter()
+            .map(|k| k.to_string())
+            .collect(),
+    };
+    let history_filter = state.get_history_filter().to_string();
     let rows = feed_sections(
         state.get_videos(),
         state.get_sections(),
         state.get_view_kind(),
         state.get_hide_shorts(),
         columns,
+        &history_filter,
+        &blocklist,
+        FeedFilter {
+            hide_watched: state.get_hide_watched(),
+            hide_live: state.get_hide_live(),
+        },
     );
     state.set_sections(ModelRc::new(VecModel::from(rows)));
 }
 
+/// Settings that leave videos out of Home and Subscriptions.
+#[derive(Clone, Copy, Default)]
+struct FeedFilter {
+    hide_watched: bool,
+    hide_live: bool,
+}
+
+impl FeedFilter {
+    fn hides(self, view_kind: i32, video: &VideoData) -> bool {
+        // Home and Subscriptions only; other pages always list everything.
+        if !matches!(view_kind, 0 | 5) {
+            return false;
+        }
+        (self.hide_watched && video.watched == crate::watch::WATCHED)
+            || (self.hide_live
+                && ["LIVE", "UPCOMING", "PREMIERE"]
+                    .iter()
+                    .any(|badge| video.duration.eq_ignore_ascii_case(badge)))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn feed_sections(
     model: ModelRc<VideoData>,
     sections: ModelRc<crate::FeedSection>,
     view_kind: i32,
     hide_shorts: bool,
     columns: i32,
+    history_filter: &str,
+    blocklist: &blocklist::Blocklist,
+    filter: FeedFilter,
 ) -> Vec<crate::FeedSection> {
     let mut rows = Vec::new();
     let columns = columns.clamp(1, 6) as usize;
@@ -1860,9 +2094,32 @@ fn feed_sections(
         .map(|s| ((s.label.to_string(), s.shorts), s.collapsed))
         .collect();
     let history = view_kind == 1;
+    let history_needle = if history {
+        history_filter.trim().to_lowercase()
+    } else {
+        String::new()
+    };
+    let apply_blocklist = blocklist::Blocklist::should_block_view(view_kind);
     let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
     for (index, video) in model.iter().enumerate() {
-        if !history && hide_shorts && video.duration == "SHORT" {
+        if (!history && hide_shorts && video.duration == "SHORT") || filter.hides(view_kind, &video)
+        {
+            continue;
+        }
+        if !history_needle.is_empty()
+            && !video.title.to_lowercase().contains(&history_needle)
+            && !video.channel.to_lowercase().contains(&history_needle)
+        {
+            continue;
+        }
+        if apply_blocklist
+            && !video.playlist
+            && blocklist.is_blocked(
+                video.channel_id.as_str(),
+                video.channel.as_str(),
+                video.title.as_str(),
+            )
+        {
             continue;
         }
         let group = if grouped {
@@ -1967,7 +2224,17 @@ mod profile_removal_tests {
             })
             .collect::<Vec<_>>(),
         ));
-        let mut rows = feed_sections(model.clone(), ModelRc::default(), 1, true, 2);
+        let empty = blocklist::Blocklist::default();
+        let mut rows = feed_sections(
+            model.clone(),
+            ModelRc::default(),
+            1,
+            true,
+            2,
+            "",
+            &empty,
+            FeedFilter::default(),
+        );
         assert_eq!(rows[0].indices.iter().collect::<Vec<_>>(), [1, 2]);
         assert_eq!(rows[1].indices.iter().collect::<Vec<_>>(), [0, 3]);
         assert!(rows[1].collapsed && rows[2].collapsed);
@@ -1978,14 +2245,144 @@ mod profile_removal_tests {
             1,
             true,
             1,
+            "",
+            &empty,
+            FeedFilter::default(),
         );
         assert!(!resized[2].collapsed);
         assert_eq!(resized[3].header_index, 2);
         assert!(resized[4].collapsed);
-        let hidden = feed_sections(model.clone(), ModelRc::default(), 0, true, 3);
+        let hidden = feed_sections(
+            model.clone(),
+            ModelRc::default(),
+            0,
+            true,
+            3,
+            "",
+            &empty,
+            FeedFilter::default(),
+        );
         assert_eq!(hidden[0].indices.iter().collect::<Vec<_>>(), [1, 2]);
-        let shown = feed_sections(model, ModelRc::default(), 0, false, 6);
+        let shown = feed_sections(
+            model,
+            ModelRc::default(),
+            0,
+            false,
+            6,
+            "",
+            &empty,
+            FeedFilter::default(),
+        );
         assert_eq!(shown[0].count, 5);
+    }
+
+    #[test]
+    fn history_local_filter_and_blocklist_respect_view_kinds() {
+        let model = ModelRc::new(VecModel::from(vec![
+            VideoData {
+                id: "1".into(),
+                title: "Rust Async Guide".into(),
+                channel: "Good Channel".into(),
+                channel_id: "UCgood".into(),
+                group: "Today".into(),
+                ..Default::default()
+            },
+            VideoData {
+                id: "2".into(),
+                title: "Spoiler Review".into(),
+                channel: "Blocked Channel".into(),
+                channel_id: "UCblocked".into(),
+                group: "Today".into(),
+                ..Default::default()
+            },
+        ]));
+        let bl = blocklist::Blocklist {
+            channels: vec![crate::config::BlockedChannel {
+                id: "UCblocked".into(),
+                name: "Blocked Channel".into(),
+            }],
+            keywords: vec!["spoiler".into()],
+        };
+        let nf = FeedFilter::default();
+        // Home (0) and Search (2) filter blocked items.
+        let home = feed_sections(model.clone(), ModelRc::default(), 0, true, 3, "", &bl, nf);
+        assert_eq!(home[0].indices.iter().collect::<Vec<_>>(), [0]);
+        let search = feed_sections(model.clone(), ModelRc::default(), 2, true, 3, "", &bl, nf);
+        assert_eq!(search[0].indices.iter().collect::<Vec<_>>(), [0]);
+        // History (1) never blocks, and local filter matches title/channel case-insensitively.
+        let hist_all = feed_sections(model.clone(), ModelRc::default(), 1, true, 3, "", &bl, nf);
+        assert_eq!(hist_all[0].indices.iter().collect::<Vec<_>>(), [0, 1]);
+        let hist_filtered = feed_sections(
+            model.clone(),
+            ModelRc::default(),
+            1,
+            true,
+            3,
+            "rust",
+            &bl,
+            nf,
+        );
+        assert_eq!(hist_filtered[0].indices.iter().collect::<Vec<_>>(), [0]);
+        // Channel (8) never blocks.
+        let channel = feed_sections(model, ModelRc::default(), 8, true, 3, "", &bl, nf);
+        assert_eq!(channel[0].indices.iter().collect::<Vec<_>>(), [0, 1]);
+    }
+
+    #[test]
+    fn watched_and_live_videos_leave_home_and_subscriptions_only() {
+        let model = ModelRc::new(VecModel::from(
+            [
+                ("10:00", crate::watch::WATCHED),
+                ("LIVE", 0),
+                ("UPCOMING", 0),
+                ("PREMIERE", 0),
+                ("20:00", crate::watch::UNWATCHED),
+            ]
+            .into_iter()
+            .map(|(duration, watched)| VideoData {
+                duration: duration.into(),
+                watched,
+                ..Default::default()
+            })
+            .collect::<Vec<_>>(),
+        ));
+        let empty = blocklist::Blocklist::default();
+        let filter = FeedFilter {
+            hide_watched: true,
+            hide_live: true,
+        };
+        for kind in [0, 5] {
+            let rows = feed_sections(
+                model.clone(),
+                ModelRc::default(),
+                kind,
+                true,
+                6,
+                "",
+                &empty,
+                filter,
+            );
+            let shown: Vec<_> = rows.iter().flat_map(|r| r.indices.iter()).collect();
+            assert_eq!(shown, [4], "view {kind}");
+        }
+        let watched_only = FeedFilter {
+            hide_watched: true,
+            hide_live: false,
+        };
+        let rows = feed_sections(
+            model.clone(),
+            ModelRc::default(),
+            0,
+            true,
+            6,
+            "",
+            &empty,
+            watched_only,
+        );
+        assert_eq!(rows[0].count, 4);
+        // Search, playlists and history keep everything.
+        let rows = feed_sections(model, ModelRc::default(), 2, true, 6, "", &empty, filter);
+        assert_eq!(rows[0].count, 5);
     }
 
     #[test]

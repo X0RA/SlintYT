@@ -5,15 +5,16 @@ export component SearchBar inherits Rectangle {
     in property <string> placeholder: "Search YouTube";
     in-out property <string> text;
     callback submitted(string);
+    callback edited(string);
     private property <int> focus-serial: AppState.search-focus-serial;
     changed focus-serial => { search-field.focus(); }
     public function focus-search() { search-field.focus(); }
     public function blur() { search-field.clear-focus(); }
     out property <bool> focused: search-field.has-focus;
     height: 48px; max-width: 600px; min-width: 100px;
-    border-radius: 26px; border-width: 1px; border-color: search-field.has-focus ? #44444e : Theme.border;
-    background: #1a1a1e;
-    drop-shadow-color: #00000088; drop-shadow-blur: 24px; drop-shadow-offset-y: 10px;
+    border-radius: 26px; border-width: 1px; border-color: search-field.has-focus ? Theme.border-strong : Theme.border;
+    background: Theme.surface;
+    drop-shadow-color: Theme.light ? #00000022 : #00000088; drop-shadow-blur: 24px; drop-shadow-offset-y: 10px;
     HorizontalLayout {
         padding-left: 18px; padding-right: 16px; spacing: 12px;
         search-button := Rectangle { width: 20px; accessible-role: button; accessible-label: "Search"; accessible-action-default => { root.submitted(root.text); }
@@ -27,6 +28,7 @@ export component SearchBar inherits Rectangle {
                 width: parent.width; height: parent.height; text <=> root.text; color: Theme.text; font-size: 14px; vertical-alignment: center; single-line: true;
                 accessible-label: root.placeholder;
                 accepted => { root.submitted(self.text); }
+                edited => { root.edited(self.text); }
             }
         }
         Rectangle { width: max(22px, slash.preferred-width + 14px); height: 20px; cross-axis-self-alignment: center; border-radius: 6px; border-width: 1px; border-color: Theme.border;

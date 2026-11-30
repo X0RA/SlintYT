@@ -1,0 +1,45 @@
+import { Button, Palette } from "std-widgets.slint";
+import { QueuePanel } from "../components/queue-panel.slint";
+import { AppState, VideoData } from "../state.slint";
+export { AppState, BrowserProfile, VideoData, FeedSection, CommentData, Breadcrumb, LinkData, BlockedChannelData } from "../state.slint";
+
+export component AppWindow inherits Window {
+    title: "Queue panel preview";
+    width: 420px; height: 680px; background: #0e0e10;
+    in-out property <string> last-action: "Ready";
+
+    init => {
+        Palette.color-scheme = ColorScheme.dark;
+        AppState.queue-index = 1;
+        AppState.queue-items = [
+            { id: "a", title: "Already played video", channel: "Workshop", duration: "12:10", thumbnail: @image-url("mock-thumbnail.svg") },
+            { id: "b", title: "Currently playing video with a long title that elides cleanly", channel: "Rust Conf", duration: "42:15", thumbnail: @image-url("mock-thumbnail.svg") },
+            { id: "c", title: "Up next: Systems programming deep dive", channel: "Systems Lab", duration: "1:04:22", thumbnail: @image-url("mock-thumbnail.svg") },
+            { id: "d", title: "Queued video without thumbnail", channel: "Indie Dev", duration: "8:05" },
+        ];
+    }
+
+    VerticalLayout {
+        padding: 16px; spacing: 12px;
+        HorizontalLayout { spacing: 8px;
+            Button { text: "Populate"; clicked => {
+                AppState.queue-index = 1;
+                AppState.queue-items = [
+                    { id: "a", title: "Already played video", channel: "Workshop", duration: "12:10", thumbnail: @image-url("mock-thumbnail.svg") },
+                    { id: "b", title: "Currently playing video", channel: "Rust Conf", duration: "42:15", thumbnail: @image-url("mock-thumbnail.svg") },
+                    { id: "c", title: "Up next video", channel: "Systems Lab", duration: "1:04:22", thumbnail: @image-url("mock-thumbnail.svg") },
+                ];
+            } }
+            Button { text: "Empty"; clicked => { AppState.queue-items = []; AppState.queue-index = -1; } }
+        }
+        Text { text: root.last-action; color: #a1a1aa; font-size: 12px; }
+        QueuePanel {
+            vertical-stretch: 1;
+            play(idx) => { AppState.queue-index = idx; root.last-action = "Play index " + idx; }
+            remove(idx) => { root.last-action = "Remove index " + idx; }
+            reorder(from, to) => { root.last-action = "Move " + from + " -> " + to; }
+            clear => { root.last-action = "Clear upcoming"; }
+            close => { root.last-action = "Close drawer"; }
+        }
+    }
+}

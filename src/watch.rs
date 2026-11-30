@@ -6,6 +6,29 @@ pub const UNKNOWN: i32 = 0;
 pub const WATCHED: i32 = 1;
 pub const UNWATCHED: i32 = 2;
 
+/// Percent of a video that must be seen before it counts as watched, from
+/// Settings → Watch status. 0 keeps YouTube's own markers unchanged.
+static THRESHOLD: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub fn set_threshold(percent: u8) {
+    THRESHOLD.store(percent.min(100), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Known progress decides watched status once a threshold is set: at or past
+/// it counts as watched (100 means reaching the end), anything less does not.
+fn apply_threshold(status: i32, progress: Option<u8>, threshold: u8) -> i32 {
+    match progress {
+        Some(progress) if threshold > 0 => {
+            if progress >= threshold {
+                WATCHED
+            } else {
+                UNWATCHED
+            }
+        }
+        _ => status,
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub enum Phase {
     #[default]
@@ -110,6 +133,7 @@ impl WatchIndex {
     }
 
     pub fn annotate(&self, items: &mut [Video]) {
+        let threshold = THRESHOLD.load(std::sync::atomic::Ordering::Relaxed);
         for item in items.iter_mut().filter(|v| !v.playlist) {
             // Page hints are observations, never additions to the history index.
             // Reconciliation supersedes observations made before its snapshot.
@@ -127,6 +151,7 @@ impl WatchIndex {
             } else {
                 UNKNOWN
             };
+            item.watched = apply_threshold(item.watched, item.watch_progress, threshold);
         }
     }
 
@@ -325,5 +350,18 @@ mod tests {
         index.failed = true;
         index.annotate(&mut items);
         assert_eq!(items[0].watched, UNKNOWN);
+    }
+
+    #[test]
+    fn watched_threshold_decides_from_known_progress() {
+        assert_eq!(apply_threshold(WATCHED, Some(30), 0), WATCHED);
+        assert_eq!(apply_threshold(WATCHED, Some(30), 90), UNWATCHED);
+        assert_eq!(apply_threshold(UNKNOWN, Some(92), 90), WATCHED);
+        assert_eq!(apply_threshold(WATCHED, Some(60), 50), WATCHED);
+        assert_eq!(apply_threshold(WATCHED, Some(99), 100), UNWATCHED);
+        assert_eq!(apply_threshold(UNKNOWN, Some(100), 100), WATCHED);
+        // Without progress, history and YouTube's markers still decide.
+        assert_eq!(apply_threshold(WATCHED, None, 90), WATCHED);
+        assert_eq!(apply_threshold(UNKNOWN, None, 90), UNKNOWN);
     }
 }

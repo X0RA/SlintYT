@@ -205,6 +205,8 @@ async fn request(session: &Session, endpoint: &str, body: Value) -> Result<Value
         } else if endpoint.starts_with("subscription/")
             || endpoint.starts_with("like/")
             || endpoint == "browse/edit_playlist"
+            || endpoint == "playlist/create"
+            || endpoint == "playlist/delete"
         {
             cache.invalidate("pages-v1").await;
             cache.invalidate("details-v1").await;
@@ -330,14 +332,16 @@ pub(super) fn wire(
     runtime: tokio::runtime::Handle,
     slot: SessionSlot,
     sender: mpsc::UnboundedSender<Command>,
+    blocklist: blocklist::SharedBlocklist,
 ) {
     let state = app.global::<AppState>();
     let discussion = Arc::new(Mutex::new(Discussion::default()));
-    let (weak, rt, sessions, data) = (
+    let (weak, rt, sessions, data, blocked) = (
         app.as_weak(),
         runtime.clone(),
         slot.clone(),
         discussion.clone(),
+        blocklist,
     );
     state.on_load_video_details(move |id| {
         let Some(app) = weak.upgrade() else { return };
@@ -365,7 +369,8 @@ pub(super) fn wire(
             return;
         }
         let session = sessions.read().unwrap().clone();
-        let (weak, data, id) = (weak.clone(), data.clone(), id.to_string());
+        let (weak, data, id, blocked) =
+            (weak.clone(), data.clone(), id.to_string(), blocked.clone());
         let Some(session) = session else {
             ui.set_details_loading(false);
             return;
@@ -381,6 +386,10 @@ pub(super) fn wire(
                     video.watch_progress = None;
                 }
                 session.annotate(&mut details.recommendations);
+                blocked
+                    .read()
+                    .unwrap()
+                    .filter_videos(&mut details.recommendations);
                 update_discussion(&weak, &data, generation, move |app| {
                     let ui = app.global::<AppState>();
                     ui.set_player_channel_initials(initials(&details.channel).into());
@@ -448,6 +457,7 @@ pub(super) fn wire(
                         details.publish_date_txt.unwrap_or_default()
                     );
                     let channel = details.channel;
+                    let title = details.name;
                     let raw = request(&session, "next", json!({"videoId":id})).await.ok();
                     if let Some(raw) = &raw {
                         let cards = youtube::renderers::recommendations(raw);
@@ -456,6 +466,7 @@ pub(super) fn wire(
                             session.annotate(&mut recommendations);
                         }
                     }
+                    blocked.read().unwrap().filter_videos(&mut recommendations);
                     let subscribed = raw
                         .as_ref()
                         .and_then(|v| youtube::find_renderer(v, "subscribeButtonRenderer"))
@@ -506,6 +517,18 @@ pub(super) fn wire(
                         ui.set_details_loading(false);
                         if let Some(total) = comments_total {
                             ui.set_comments_total(total.into());
+                        }
+                        // A pasted link starts with a placeholder title.
+                        if ui.get_player_title() == super::open::LINK_TITLE {
+                            ui.set_player_title(title.as_str().into());
+                            let trail = ui.get_breadcrumbs();
+                            if let Some(last) = trail.row_count().checked_sub(1)
+                                && let Some(mut crumb) = trail.row_data(last)
+                                && crumb.title == super::open::LINK_TITLE
+                            {
+                                crumb.title = title.as_str().into();
+                                trail.set_row_data(last, crumb);
+                            }
                         }
                         ui.set_player_channel(channel.name.clone().into());
                         crate::player::media_keys::refresh(&app);
@@ -1001,6 +1024,343 @@ pub(super) fn wire(
             toast(&weak, result, "Video saved to playlist".into());
         });
     });
+    let (weak, rt, sessions, save_to_sender) =
+        (app.as_weak(), runtime.clone(), slot.clone(), sender.clone());
+    state.on_save_video_to(move |video_id, playlist| {
+        let Some(app) = weak.upgrade() else { return };
+        let ui = app.global::<AppState>();
+        if ui.get_action_busy() || video_id.is_empty() || playlist.is_empty() {
+            return;
+        }
+        ui.set_action_busy(true);
+        let (video_id, playlist) = (video_id.to_string(), playlist.to_string());
+        let (weak, session, sender) = (
+            weak.clone(),
+            sessions.read().unwrap().clone(),
+            save_to_sender.clone(),
+        );
+        rt.spawn(async move {
+            let result = if let Some(session) = &session {
+                request(
+                    session,
+                    "browse/edit_playlist",
+                    json!({"playlistId": playlist.as_str(), "actions": [{"action": "ACTION_ADD_VIDEO", "addedVideoId": video_id}]}),
+                )
+                .await
+                .map(|_| ())
+            } else {
+                Err("Connect a browser first.".into())
+            };
+            if result.is_ok()
+                && let Some(session) = session
+            {
+                let _ = sender.send(Command::PlaylistChanged {
+                    bookmarks_current: false,
+                    playlist: playlist.clone(),
+                    session,
+                });
+            }
+            let msg = if playlist == "WL" {
+                "Saved to Watch later"
+            } else {
+                "Video saved to playlist"
+            };
+            toast(&weak, result, msg.into());
+        });
+    });
+    let (weak, rt, sessions) = (app.as_weak(), runtime.clone(), slot.clone());
+    state.on_open_save_menu(move || {
+        let Some(app) = weak.upgrade() else { return };
+        let ui = app.global::<AppState>();
+        let video_id = ui.get_player_video_id().to_string();
+        if video_id.is_empty() || video_id.starts_with("twitch:") {
+            return;
+        }
+        let Some(session) = sessions.read().unwrap().clone() else {
+            return;
+        };
+        ui.set_save_menu_loading(true);
+        let weak = weak.clone();
+        rt.spawn(async move {
+            let raw = request(
+                &session,
+                "playlist/get_add_to_playlist",
+                json!({"videoIds": [video_id]}),
+            )
+            .await;
+            update(&weak, move |app| {
+                let ui = app.global::<AppState>();
+                ui.set_save_menu_loading(false);
+                if ui.get_player_video_id() != video_id {
+                    return;
+                }
+                if let Ok(value) = raw {
+                    let entries = parse_add_to_playlist(&value);
+                    let mut wl_contains = false;
+                    let mut rows = Vec::new();
+                    for (pl_id, title, contains) in entries {
+                        if pl_id == "WL" {
+                            wl_contains = contains;
+                        } else if pl_id != "LL" {
+                            rows.push(VideoData {
+                                id: pl_id.into(),
+                                title: title.into(),
+                                playlist: true,
+                                subscribed: contains,
+                                ..Default::default()
+                            });
+                        }
+                    }
+                    ui.set_save_wl_contains(wl_contains);
+                    if !rows.is_empty() {
+                        ui.set_save_playlists(ModelRc::new(VecModel::from(rows)));
+                    }
+                }
+            });
+        });
+    });
+    let (weak, rt, sessions, toggle_sender) =
+        (app.as_weak(), runtime.clone(), slot.clone(), sender.clone());
+    state.on_toggle_save_video(move |playlist, currently_in| {
+        let Some(app) = weak.upgrade() else { return };
+        let ui = app.global::<AppState>();
+        if ui.get_action_busy() {
+            return;
+        }
+        ui.set_action_busy(true);
+        let video_id = ui.get_player_video_id().to_string();
+        let playlist = playlist.to_string();
+        let (weak, session, sender) = (
+            weak.clone(),
+            sessions.read().unwrap().clone(),
+            toggle_sender.clone(),
+        );
+        rt.spawn(async move {
+            let action = if currently_in {
+                json!({"action": "ACTION_REMOVE_VIDEO_BY_VIDEO_ID", "removedVideoId": video_id})
+            } else {
+                json!({"action": "ACTION_ADD_VIDEO", "addedVideoId": video_id})
+            };
+            let result = if let Some(session) = &session {
+                request(
+                    session,
+                    "browse/edit_playlist",
+                    json!({"playlistId": playlist.as_str(), "actions": [action]}),
+                )
+                .await
+                .map(|_| ())
+            } else {
+                Err("Connect a browser first.".into())
+            };
+            if result.is_ok() {
+                let pl = playlist.clone();
+                let now_in = !currently_in;
+                update(&weak, move |app| {
+                    let ui = app.global::<AppState>();
+                    if pl == "WL" {
+                        ui.set_save_wl_contains(now_in);
+                    } else {
+                        let model = ui.get_save_playlists();
+                        for i in 0..model.row_count() {
+                            if let Some(mut row) = model.row_data(i)
+                                && row.id == pl
+                            {
+                                row.subscribed = now_in;
+                                model.set_row_data(i, row);
+                                break;
+                            }
+                        }
+                    }
+                });
+                if let Some(session) = session {
+                    let _ = sender.send(Command::PlaylistChanged {
+                        bookmarks_current: false,
+                        playlist,
+                        session,
+                    });
+                }
+            }
+            toast(
+                &weak,
+                result,
+                if currently_in {
+                    "Removed from playlist"
+                } else {
+                    "Video saved to playlist"
+                }
+                .into(),
+            );
+        });
+    });
+    let (weak, rt, sessions, create_sender) =
+        (app.as_weak(), runtime.clone(), slot.clone(), sender.clone());
+    state.on_create_playlist(move |title, privacy, initial_video_id| {
+        let title = title.trim().to_owned();
+        if title.is_empty() {
+            return;
+        }
+        let Some(app) = weak.upgrade() else { return };
+        let ui = app.global::<AppState>();
+        if ui.get_action_busy() {
+            return;
+        }
+        ui.set_action_busy(true);
+        let privacy_status = match privacy {
+            1 => "UNLISTED",
+            2 => "PUBLIC",
+            _ => "PRIVATE",
+        };
+        let initial_video_id = initial_video_id.trim().to_owned();
+        let (weak, session, sender) = (
+            weak.clone(),
+            sessions.read().unwrap().clone(),
+            create_sender.clone(),
+        );
+        rt.spawn(async move {
+            let mut body = json!({"title": title, "privacyStatus": privacy_status});
+            if !initial_video_id.is_empty() {
+                body["videoIds"] = json!([initial_video_id]);
+            }
+            let result = if let Some(session) = &session {
+                request(session, "playlist/create", body).await
+            } else {
+                Err("Connect a browser first.".into())
+            };
+            let ok = result.as_ref().map(|_| ()).map_err(Clone::clone);
+            if let Ok(value) = result {
+                let new_id = value["playlistId"].as_str().unwrap_or_default().to_owned();
+                if !new_id.is_empty() {
+                    let title_for_ui = title.clone();
+                    let has_initial = !initial_video_id.is_empty();
+                    update(&weak, move |app| {
+                        let ui = app.global::<AppState>();
+                        let mut rows = ui.get_save_playlists().iter().collect::<Vec<_>>();
+                        rows.insert(
+                            0,
+                            VideoData {
+                                id: new_id.into(),
+                                title: title_for_ui.into(),
+                                playlist: true,
+                                subscribed: has_initial,
+                                ..Default::default()
+                            },
+                        );
+                        ui.set_save_playlists(ModelRc::new(VecModel::from(rows)));
+                    });
+                }
+                if let Some(session) = session {
+                    let _ = sender.send(Command::PlaylistChanged {
+                        bookmarks_current: false,
+                        playlist: String::new(),
+                        session,
+                    });
+                }
+            }
+            toast(&weak, ok, format!("Created playlist “{title}”"));
+        });
+    });
+    let (weak, rt, sessions, rename_sender) =
+        (app.as_weak(), runtime.clone(), slot.clone(), sender.clone());
+    state.on_rename_playlist(move |id, new_title| {
+        let new_title = new_title.trim().to_owned();
+        let id = id.to_string();
+        if new_title.is_empty() || id.is_empty() || id == "WL" || id == "LL" {
+            return;
+        }
+        let Some(app) = weak.upgrade() else { return };
+        let ui = app.global::<AppState>();
+        if ui.get_action_busy() {
+            return;
+        }
+        ui.set_action_busy(true);
+        let (weak, session, sender) = (
+            weak.clone(),
+            sessions.read().unwrap().clone(),
+            rename_sender.clone(),
+        );
+        rt.spawn(async move {
+            let result = if let Some(session) = &session {
+                request(
+                    session,
+                    "browse/edit_playlist",
+                    json!({
+                        "playlistId": id.as_str(),
+                        "actions": [{"action": "ACTION_SET_PLAYLIST_NAME", "playlistName": new_title.as_str()}]
+                    }),
+                )
+                .await
+                .map(|_| ())
+            } else {
+                Err("Connect a browser first.".into())
+            };
+            if result.is_ok() {
+                let title_ui = new_title.clone();
+                let id_ui = id.clone();
+                update(&weak, move |app| {
+                    let ui = app.global::<AppState>();
+                    if ui.get_current_playlist() == id_ui {
+                        ui.set_page_title(title_ui.into());
+                    }
+                });
+                if let Some(session) = session {
+                    let _ = sender.send(Command::PlaylistChanged {
+                        bookmarks_current: false,
+                        playlist: id,
+                        session,
+                    });
+                }
+            }
+            toast(&weak, result, format!("Renamed to “{new_title}”"));
+        });
+    });
+    let (weak, rt, sessions, delete_sender) =
+        (app.as_weak(), runtime.clone(), slot.clone(), sender.clone());
+    state.on_delete_playlist(move |id| {
+        let id = id.to_string();
+        if id.is_empty() || id == "WL" || id == "LL" {
+            return;
+        }
+        let Some(app) = weak.upgrade() else { return };
+        let ui = app.global::<AppState>();
+        if ui.get_action_busy() {
+            return;
+        }
+        ui.set_action_busy(true);
+        let (weak, session, sender) = (
+            weak.clone(),
+            sessions.read().unwrap().clone(),
+            delete_sender.clone(),
+        );
+        rt.spawn(async move {
+            let result = if let Some(session) = &session {
+                request(
+                    session,
+                    "playlist/delete",
+                    json!({"playlistId": id.as_str()}),
+                )
+                .await
+                .map(|_| ())
+            } else {
+                Err("Connect a browser first.".into())
+            };
+            if result.is_ok() {
+                if let Some(session) = session {
+                    let _ = sender.send(Command::PlaylistChanged {
+                        bookmarks_current: false,
+                        playlist: id.clone(),
+                        session,
+                    });
+                }
+                update(&weak, move |app| {
+                    let ui = app.global::<AppState>();
+                    if ui.get_current_playlist() == id {
+                        ui.invoke_open_playlists();
+                    }
+                });
+            }
+            toast(&weak, result, "Playlist deleted".into());
+        });
+    });
     let (weak, rt, sessions) = (app.as_weak(), runtime.clone(), slot.clone());
     state.on_edit_playlist(move |index, destination| {
         let Some(app) = weak.upgrade() else { return };
@@ -1172,7 +1532,8 @@ pub(super) fn wire(
     state.on_copy_link(move |url| {
         if let Some(app) = weak.upgrade() {
             let ui = app.global::<AppState>();
-            ui.set_clipboard_text(url);
+            let cleaned = url.replace("twitch.tv/videos/twitch:", "twitch.tv/videos/");
+            ui.set_clipboard_text(cleaned.into());
             ui.set_clipboard_serial(ui.get_clipboard_serial() + 1);
             app.global::<AppState>().set_toast("Link copied".into());
         }
@@ -1210,6 +1571,38 @@ pub(super) fn wire(
             }
         });
     });
+}
+
+pub(crate) fn parse_add_to_playlist(value: &Value) -> Vec<(String, String, bool)> {
+    let mut out = Vec::new();
+    collect_add_to_playlist(value, &mut out);
+    out
+}
+
+fn collect_add_to_playlist(value: &Value, out: &mut Vec<(String, String, bool)>) {
+    match value {
+        Value::Object(map) => {
+            if let Some(renderer) = map.get("playlistAddToOptionRenderer")
+                && let Some(id) = renderer["playlistId"].as_str()
+                && !id.is_empty()
+            {
+                let title = youtube::text(&renderer["title"]);
+                let contains = renderer["containsSelectedVideos"].as_str() == Some("ALL");
+                if !out.iter().any(|(existing, _, _)| existing == id) {
+                    out.push((id.to_owned(), title, contains));
+                }
+            }
+            for v in map.values() {
+                collect_add_to_playlist(v, out);
+            }
+        }
+        Value::Array(arr) => {
+            for v in arr {
+                collect_add_to_playlist(v, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn playlist_action(rows: &[VideoData], index: usize, destination: i32) -> Option<Value> {
@@ -1489,5 +1882,39 @@ mod tests {
         assert_eq!(timestamp("2m5"), Some(125));
         assert_eq!(timestamp("bad"), None);
         assert_eq!(timestamp("999999999999999999999999999h"), None);
+    }
+
+    #[test]
+    fn add_to_playlist_membership_parses_all_and_none_states() {
+        let raw = json!({
+            "contents": [{
+                "addToPlaylistRenderer": {
+                    "playlists": [
+                        {
+                            "playlistAddToOptionRenderer": {
+                                "playlistId": "WL",
+                                "title": {"simpleText": "Watch later"},
+                                "containsSelectedVideos": "ALL"
+                            }
+                        },
+                        {
+                            "playlistAddToOptionRenderer": {
+                                "playlistId": "PL_rust",
+                                "title": {"runs": [{"text": "Rust talks"}]},
+                                "containsSelectedVideos": "NONE"
+                            }
+                        }
+                    ]
+                }
+            }]
+        });
+        let parsed = parse_add_to_playlist(&raw);
+        assert_eq!(
+            parsed,
+            vec![
+                ("WL".into(), "Watch later".into(), true),
+                ("PL_rust".into(), "Rust talks".into(), false),
+            ]
+        );
     }
 }

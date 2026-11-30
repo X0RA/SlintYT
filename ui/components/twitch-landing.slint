@@ -1,6 +1,8 @@
 import { Theme } from "../theme.slint";
 import { AppState, TwitchFollow } from "../state.slint";
 import { Avatar } from "avatar.slint";
+import { Icon } from "icon.slint";
+import { SearchBar } from "search-bar.slint";
 import { TwitchVideoCard } from "twitch-video-card.slint";
 // Small text button for the right of a section heading, e.g. "See all".
 export component HeadingLink inherits Rectangle {
@@ -23,29 +25,53 @@ export component SectionHeading inherits HorizontalLayout {
 component FollowCard inherits Rectangle {
     in property <TwitchFollow> item;
     callback activate();
-    height: 56px;
-    border-radius: 10px; border-width: 1px; border-color: touch.has-hover ? #44444e : Theme.border;
+    callback watch-live();
+    height: 60px;
+    border-radius: 10px; border-width: 1px; border-color: root.item.live ? #dc262680 : touch.has-hover ? #44444e : Theme.border;
     background: touch.has-hover ? Theme.hover : Theme.card;
-    accessible-role: button; accessible-label: root.item.name; accessible-description: root.item.status; accessible-action-default => { root.activate(); }
+    accessible-role: button; accessible-label: root.item.name; accessible-description: root.item.live ? "Live" : root.item.status; accessible-action-default => { root.activate(); }
     touch := TouchArea { mouse-cursor: pointer; clicked => { root.activate(); } }
     HorizontalLayout {
-        padding-left: 10px; padding-right: 10px; spacing: 10px;
-        Avatar { width: 34px; height: 34px; y: (parent.height - self.height) / 2; initials: root.item.initials; tone: root.item.tone; url: root.item.picture; accessible-role: none; }
-        VerticalLayout { alignment: center; spacing: 2px;
+        padding-left: 10px; padding-right: 10px; spacing: 10px; cross-axis-alignment: center;
+        Avatar { width: 34px; height: 34px; initials: root.item.initials; tone: root.item.tone; url: root.item.picture; accessible-role: none; }
+        VerticalLayout { horizontal-stretch: 1; min-width: 0px; alignment: center; spacing: 2px;
             Text { text: root.item.name; color: Theme.text; font-size: 13px; font-weight: 600; overflow: elide; }
-            if root.item.status != "" : Text { text: root.item.status; color: root.item.fresh ? Theme.accent : Theme.subtle; font-size: 11px; overflow: elide; }
+            if root.item.live && (root.item.live-game != "" || root.item.live-title != "") : Text {
+                text: root.item.live-game != "" ? root.item.live-game : root.item.live-title;
+                color: Theme.muted; font-size: 11px; overflow: elide;
+            }
+            if !root.item.live && root.item.status != "" : Text { text: root.item.status; color: root.item.fresh ? Theme.accent : Theme.subtle; font-size: 11px; overflow: elide; }
+        }
+        if root.item.live : Rectangle {
+            horizontal-stretch: 0;
+            width: live-watch-row.preferred-width; height: 28px; border-radius: 8px;
+            background: watch-touch.has-hover ? #ef4444 : #dc2626;
+            accessible-role: button; accessible-label: "Watch " + root.item.name + " live";
+            accessible-action-default => { root.watch-live(); }
+            live-watch-row := HorizontalLayout {
+                padding-left: 9px; padding-right: 10px; spacing: 5px; cross-axis-alignment: center;
+                Icon { name: "play"; width: 11px; height: 11px; tint: white; }
+                Text {
+                    text: root.item.viewers != "" ? "LIVE · " + root.item.viewers : "LIVE";
+                    color: white; font-size: 11px; font-weight: 700;
+                    vertical-alignment: center;
+                }
+            }
+            watch-touch := TouchArea { mouse-cursor: pointer; clicked => { root.watch-live(); } }
         }
     }
 }
-// Shown on the Twitch page with no search: followed channels, then bookmarked
-// videos. Both are kept on this computer.
+// Shown on the Twitch page with no search: followed channels, latest VODs
+// from following, recently watched VODs, and bookmarked videos.
 export component TwitchLanding inherits Rectangle {
     // Match the YouTube feed's column breakpoints, card widths and gutters.
     in property <int> columns: max(1, min(4, floor((root.width + 20px) / 310px)));
     in property <length> card-width: floor((root.width - (root.columns - 1) * 20px) / root.columns / 1px) * 1px;
     in property <length> gap: 12px;
-    private property <int> follow-columns: max(1, floor((root.width + root.gap) / (230px + root.gap)));
+    private property <int> follow-columns: max(1, floor((root.width + root.gap) / (260px + root.gap)));
     private property <length> follow-width: (root.width - root.gap * (root.follow-columns - 1)) / root.follow-columns;
+    private property <string> watched-filter: AppState.twitch-watched-filter;
+    changed watched-filter => { AppState.twitch-watched-filter-changed(); }
     height: layout.preferred-height;
     layout := VerticalLayout {
         spacing: 14px; alignment: start;
@@ -57,7 +83,7 @@ export component TwitchLanding inherits Rectangle {
             }
         }
         if AppState.twitch-following-list.length == 0 : Text {
-            text: "Channels you follow show up here, with how many new videos they've posted since you last looked. Follow a channel from search or its page.";
+            text: "Channels you follow show up here, with live status and how many new videos they've posted since you last looked. Follow a channel from search or its page.";
             color: Theme.subtle; font-size: 13px; wrap: word-wrap;
         }
         if AppState.twitch-following-list.length > 0 : FlexboxLayout {
@@ -65,6 +91,52 @@ export component TwitchLanding inherits Rectangle {
             for item in AppState.twitch-following-list : twitch-follow-card := FollowCard {
                 width: root.follow-width; item: item;
                 activate => { AppState.twitch-open-user({ id: item.login, title: item.name, subtitle: "@" + item.login, picture: item.picture, initials: item.initials, tone: item.tone }); }
+                watch-live => { AppState.twitch-play("twitch-live:" + item.login, item.live-title != "" ? item.live-title : item.name + " (Live)", item.name); }
+            }
+        }
+        if AppState.twitch-following-feed.length > 0 : Rectangle { height: 14px; }
+        if AppState.twitch-following-feed.length > 0 : HorizontalLayout {
+            SectionHeading {
+                text: "Latest from following";
+                count: AppState.twitch-following-feed-total > 0 ? AppState.twitch-following-feed-total + (AppState.twitch-following-feed-total == 1 ? " video" : " videos") : "";
+            }
+            if AppState.twitch-following-feed-total > 12 : twitch-feed-more := HeadingLink {
+                text: AppState.twitch-following-feed-all ? "Show less" : "Show more";
+                clicked => { AppState.twitch-following-feed-toggle(); }
+            }
+        }
+        if AppState.twitch-following-feed.length > 0 : Rectangle {
+            height: ceil(AppState.twitch-following-feed.length / root.columns) * (round(root.card-width * 9 / 16 / 1px) * 1px + 39px + 24px) - 24px;
+            for item[index] in AppState.twitch-following-feed : twitch-feed-card := TwitchVideoCard {
+                x: mod(index, root.columns) * (root.card-width + 20px);
+                y: floor(index / root.columns) * (self.height + 24px);
+                width: root.card-width; item: item;
+                activate => { AppState.twitch-play(item.id, item.title, item.channel); }
+            }
+        }
+        if AppState.twitch-watched.length > 0 || AppState.twitch-watched-filter != "" : Rectangle { height: 14px; }
+        if AppState.twitch-watched.length > 0 || AppState.twitch-watched-filter != "" : HorizontalLayout { spacing: 12px; cross-axis-alignment: center;
+            SectionHeading {
+                text: "Recently watched";
+                count: AppState.twitch-watched.length > 0 ? AppState.twitch-watched.length + (AppState.twitch-watched.length == 1 ? " video" : " videos") : "";
+            }
+            twitch-watched-search := SearchBar {
+                width: min(260px, max(140px, root.width * 0.35));
+                placeholder: "Filter watched";
+                text <=> AppState.twitch-watched-filter;
+            }
+        }
+        if AppState.twitch-watched.length == 0 && AppState.twitch-watched-filter != "" : Text {
+            text: "No watched videos match \"" + AppState.twitch-watched-filter + "\".";
+            color: Theme.subtle; font-size: 13px; wrap: word-wrap;
+        }
+        if AppState.twitch-watched.length > 0 : Rectangle {
+            height: ceil(AppState.twitch-watched.length / root.columns) * (round(root.card-width * 9 / 16 / 1px) * 1px + 39px + 24px) - 24px;
+            for item[index] in AppState.twitch-watched : twitch-watched-card := TwitchVideoCard {
+                x: mod(index, root.columns) * (root.card-width + 20px);
+                y: floor(index / root.columns) * (self.height + 24px);
+                width: root.card-width; item: item;
+                activate => { AppState.twitch-play(item.id, item.title, item.channel); }
             }
         }
         Rectangle { height: 14px; }

@@ -1,0 +1,69 @@
+import { Theme } from "../theme.slint";
+import { AppState } from "../state.slint";
+import { Choice } from "choice.slint";
+import { ActionButton } from "action-button.slint";
+
+// Filter bar shown on YouTube search results (view-kind == 2).
+export component YoutubeFilterBar inherits FlexboxLayout {
+    in-out property <int> upload-date: AppState.search-date;
+    in-out property <int> duration: AppState.search-duration;
+    in-out property <int> item-type: AppState.search-type;
+    in-out property <int> sort-by: AppState.search-sort;
+    callback filters-changed();
+    callback reset();
+    filters-changed => { AppState.search-filters-changed(); }
+    reset => { AppState.search-filters-reset(); }
+
+    private property <bool> has-active: root.upload-date != 0 || root.duration != 0 || root.item-type != 0 || root.sort-by != 0;
+
+    spacing: 12px;
+    alignment: start;
+    cross-axis-alignment: center;
+
+    HorizontalLayout { spacing: 8px; cross-axis-alignment: center;
+        Text { text: "Upload date"; color: Theme.subtle; font-size: 13px; vertical-alignment: center; }
+        Choice {
+            label: "Upload date";
+            options: ["Any time", "Last hour", "Today", "This week", "This month", "This year"];
+            current-index <=> root.upload-date;
+            selected(i) => { AppState.search-date = i; root.filters-changed(); }
+        }
+    }
+
+    HorizontalLayout { spacing: 8px; cross-axis-alignment: center;
+        Text { text: "Duration"; color: Theme.subtle; font-size: 13px; vertical-alignment: center; }
+        Choice {
+            label: "Duration";
+            options: ["Any", "Under 4 min", "4 – 20 min", "Over 20 min"];
+            current-index <=> root.duration;
+            selected(i) => { AppState.search-duration = i; root.filters-changed(); }
+        }
+    }
+
+    HorizontalLayout { spacing: 8px; cross-axis-alignment: center;
+        Text { text: "Type"; color: Theme.subtle; font-size: 13px; vertical-alignment: center; }
+        Choice {
+            label: "Type";
+            options: ["All", "Video", "Channel", "Playlist"];
+            current-index <=> root.item-type;
+            selected(i) => { AppState.search-type = i; root.filters-changed(); }
+        }
+    }
+
+    HorizontalLayout { spacing: 8px; cross-axis-alignment: center;
+        Text { text: "Sort by"; color: Theme.subtle; font-size: 13px; vertical-alignment: center; }
+        Choice {
+            label: "Sort by";
+            options: ["Relevance", "Upload date", "View count", "Rating"];
+            current-index <=> root.sort-by;
+            selected(i) => { AppState.search-sort = i; root.filters-changed(); }
+        }
+    }
+
+    if root.has-active : ActionButton {
+        height: 36px;
+        text: "Reset";
+        quiet: true;
+        clicked => { root.reset(); }
+    }
+}

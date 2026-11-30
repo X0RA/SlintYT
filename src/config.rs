@@ -40,8 +40,59 @@ impl SavedProfile {
     }
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SegmentAction {
+    Off,
+    Highlight,
+    ManualSkip,
+    AutoSkip,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SponsorBlockSettings {
+    pub enabled: bool,
+    pub sponsor: SegmentAction,
+    pub selfpromo: SegmentAction,
+    pub interaction: SegmentAction,
+    pub intro: SegmentAction,
+    pub outro: SegmentAction,
+    pub preview: SegmentAction,
+    pub filler: SegmentAction,
+    pub music_offtopic: SegmentAction,
+}
+
+impl Default for SponsorBlockSettings {
+    fn default() -> Self {
+        use SegmentAction::*;
+        Self {
+            enabled: false,
+            sponsor: AutoSkip,
+            selfpromo: ManualSkip,
+            interaction: ManualSkip,
+            intro: ManualSkip,
+            outro: ManualSkip,
+            preview: Off,
+            filler: Off,
+            music_offtopic: Off,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockedChannel {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Serialize, Deserialize)]
 pub struct Settings {
+    #[serde(default)]
+    pub sponsorblock: SponsorBlockSettings,
     #[serde(default)]
     pub show_shorts: bool,
     #[serde(default)]
@@ -50,11 +101,251 @@ pub struct Settings {
     pub bookmarks_enabled: bool,
     #[serde(default)]
     pub twitch_enabled: bool,
+    #[serde(default = "default_true")]
+    pub twitch_third_party_emotes: bool,
+    #[serde(default)]
+    pub blocked_channels: Vec<BlockedChannel>,
+    #[serde(default)]
+    pub blocked_keywords: Vec<String>,
     /// `browser` was the sole field before saved profiles were introduced.
     #[serde(default, alias = "browser")]
     pub current_profile: Option<Selection>,
     #[serde(default)]
     pub profiles: Vec<SavedProfile>,
+    #[serde(default)]
+    pub engine: EngineSettings,
+    #[serde(default)]
+    pub interface: InterfaceSettings,
+    #[serde(default)]
+    pub watch: WatchSettings,
+    #[serde(default)]
+    pub feed: FeedSettings,
+    #[serde(default)]
+    pub account: AccountSettings,
+}
+
+/// mpv's `hwdec` choices, in the order Settings → Video engine lists them.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Hwdec {
+    #[default]
+    AutoSafe,
+    Vaapi,
+    Nvdec,
+    Vulkan,
+    No,
+}
+pub const HWDECS: [Hwdec; 5] = [
+    Hwdec::AutoSafe,
+    Hwdec::Vaapi,
+    Hwdec::Nvdec,
+    Hwdec::Vulkan,
+    Hwdec::No,
+];
+
+impl Hwdec {
+    pub fn mpv(self) -> &'static str {
+        match self {
+            Self::AutoSafe => "auto-safe",
+            Self::Vaapi => "vaapi",
+            Self::Nvdec => "nvdec",
+            Self::Vulkan => "vulkan",
+            Self::No => "no",
+        }
+    }
+}
+
+/// Stream buffer sizes in MB, in Settings order.
+pub const BUFFERS_MB: [u32; 3] = [150, 50, 500];
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LogLevel {
+    #[default]
+    Warn,
+    Error,
+    Info,
+    Debug,
+}
+pub const LOG_LEVELS: [LogLevel; 4] = [
+    LogLevel::Warn,
+    LogLevel::Error,
+    LogLevel::Info,
+    LogLevel::Debug,
+];
+
+impl LogLevel {
+    pub fn mpv(self) -> &'static str {
+        match self {
+            Self::Warn => "warn",
+            Self::Error => "error",
+            Self::Info => "info",
+            Self::Debug => "debug",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EngineSettings {
+    pub hwdec: Hwdec,
+    pub buffer_mb: u32,
+    pub load_mpv_conf: bool,
+    pub extra_mpv_options: String,
+    pub log_level: LogLevel,
+}
+
+impl Default for EngineSettings {
+    fn default() -> Self {
+        Self {
+            hwdec: Hwdec::AutoSafe,
+            buffer_mb: BUFFERS_MB[0],
+            load_mpv_conf: false,
+            extra_mpv_options: String::new(),
+            log_level: LogLevel::Warn,
+        }
+    }
+}
+
+/// Options SlintYT relies on, which extra options may never override.
+const RESERVED_MPV_OPTIONS: [&str; 4] = ["vo", "ytdl", "terminal", "load-scripts"];
+
+impl EngineSettings {
+    pub fn normalize(&mut self) {
+        if !BUFFERS_MB.contains(&self.buffer_mb) {
+            self.buffer_mb = BUFFERS_MB[0];
+        }
+        self.extra_mpv_options = self.extra_mpv_options.chars().take(2000).collect();
+    }
+
+    /// Parses extra options as shell-quoted `key=value` pairs. Malformed
+    /// pairs and options SlintYT depends on are skipped.
+    pub fn extra_options(&self) -> Vec<(String, String)> {
+        let Some(words) = shlex::split(&self.extra_mpv_options) else {
+            return Vec::new();
+        };
+        words
+            .into_iter()
+            .filter_map(|word| {
+                let word = word.strip_prefix("--").unwrap_or(&word).to_owned();
+                let (key, value) = word.split_once('=')?;
+                let key = key.trim();
+                let valid = !key.is_empty()
+                    && key
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'/');
+                (valid && !RESERVED_MPV_OPTIONS.contains(&key))
+                    .then(|| (key.to_owned(), value.to_owned()))
+            })
+            .collect()
+    }
+}
+
+pub const SCALES: [Option<f32>; 5] = [None, Some(1.0), Some(1.25), Some(1.5), Some(2.0)];
+pub const CONTROLS_HIDE: [Option<u32>; 4] = [Some(3000), Some(2000), Some(5000), None];
+pub const ACCENTS: [&str; 5] = ["#ff5a3c", "#3b82f6", "#8b5cf6", "#10b981", "#f43f5e"];
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ThemeMode {
+    #[default]
+    Dark,
+    Light,
+    System,
+}
+pub const THEME_MODES: [ThemeMode; 3] = [ThemeMode::Dark, ThemeMode::Light, ThemeMode::System];
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InterfaceSettings {
+    pub scale_override: Option<f32>,
+    pub controls_hide_ms: Option<u32>,
+    pub theme_mode: ThemeMode,
+    pub accent_index: usize,
+}
+
+impl Default for InterfaceSettings {
+    fn default() -> Self {
+        Self {
+            scale_override: None,
+            controls_hide_ms: Some(3000),
+            theme_mode: ThemeMode::Dark,
+            accent_index: 0,
+        }
+    }
+}
+
+impl InterfaceSettings {
+    pub fn normalize(&mut self) {
+        if !SCALES.contains(&self.scale_override) {
+            self.scale_override = None;
+        }
+        if !CONTROLS_HIDE.contains(&self.controls_hide_ms) {
+            self.controls_hide_ms = Some(3000);
+        }
+        if self.accent_index >= ACCENTS.len() {
+            self.accent_index = 0;
+        }
+    }
+}
+
+pub const WATCHED_THRESHOLDS: [u8; 4] = [90, 50, 75, 100];
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WatchSettings {
+    pub watched_threshold: u8,
+    pub sync_progress: bool,
+    pub hide_watched: bool,
+}
+
+impl Default for WatchSettings {
+    fn default() -> Self {
+        Self {
+            watched_threshold: 90,
+            sync_progress: true,
+            hide_watched: false,
+        }
+    }
+}
+
+#[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FeedSettings {
+    pub hide_live_and_premieres: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AccountSettings {
+    pub refresh_on_launch: bool,
+}
+
+impl Default for AccountSettings {
+    fn default() -> Self {
+        Self {
+            refresh_on_launch: true,
+        }
+    }
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            sponsorblock: SponsorBlockSettings::default(),
+            show_shorts: false,
+            playback: crate::playback_settings::Preferences::default(),
+            engine: EngineSettings::default(),
+            interface: InterfaceSettings::default(),
+            watch: WatchSettings::default(),
+            feed: FeedSettings::default(),
+            account: AccountSettings::default(),
+            bookmarks_enabled: false,
+            twitch_enabled: false,
+            twitch_third_party_emotes: true,
+            blocked_channels: Vec::new(),
+            blocked_keywords: Vec::new(),
+            current_profile: None,
+            profiles: Vec::new(),
+        }
+    }
 }
 
 impl Settings {
@@ -102,6 +393,11 @@ impl Store {
                     "Saved browser settings are invalid. Please choose your browser again.",
                 )?;
                 settings.playback.normalize();
+                settings.engine.normalize();
+                settings.interface.normalize();
+                if !WATCHED_THRESHOLDS.contains(&settings.watch.watched_threshold) {
+                    settings.watch.watched_threshold = WatchSettings::default().watched_threshold;
+                }
                 if let Some(current) = settings.current_profile.clone()
                     && !settings.profiles.iter().any(|p| p.selection == current)
                 {
@@ -193,6 +489,20 @@ impl Store {
         self.write(&settings)
     }
 
+    pub fn save_sponsorblock(&self, preferences: &SponsorBlockSettings) -> Result<()> {
+        let _guard = SETTINGS_WRITE.lock().unwrap();
+        let mut settings = self.load_settings()?;
+        settings.sponsorblock = preferences.clone();
+        self.write(&settings)
+    }
+
+    pub fn save_twitch_third_party_emotes(&self, enabled: bool) -> Result<()> {
+        let _guard = SETTINGS_WRITE.lock().unwrap();
+        let mut settings = self.load_settings()?;
+        settings.twitch_third_party_emotes = enabled;
+        self.write(&settings)
+    }
+
     pub fn save_show_shorts(&self, show: bool) -> Result<()> {
         let _lock = SETTINGS_WRITE.lock().unwrap();
         let mut settings = self.load_settings()?;
@@ -205,6 +515,61 @@ impl Store {
         let mut settings = self.load_settings()?;
         settings.playback = playback.clone();
         settings.playback.normalize();
+        self.write(&settings)
+    }
+
+    pub fn add_blocked_channel(&self, channel: BlockedChannel) -> Result<Vec<BlockedChannel>> {
+        let _guard = SETTINGS_WRITE.lock().unwrap();
+        let mut settings = self.load_settings()?;
+        if !channel.id.is_empty() && !settings.blocked_channels.iter().any(|c| c.id == channel.id) {
+            settings.blocked_channels.push(channel);
+            self.write(&settings)?;
+        }
+        Ok(settings.blocked_channels)
+    }
+
+    pub fn remove_blocked_channel(&self, id: &str) -> Result<Vec<BlockedChannel>> {
+        let _guard = SETTINGS_WRITE.lock().unwrap();
+        let mut settings = self.load_settings()?;
+        settings.blocked_channels.retain(|c| c.id != id);
+        self.write(&settings)?;
+        Ok(settings.blocked_channels)
+    }
+
+    pub fn add_blocked_keyword(&self, keyword: &str) -> Result<Vec<String>> {
+        let _guard = SETTINGS_WRITE.lock().unwrap();
+        let keyword = keyword.trim();
+        let mut settings = self.load_settings()?;
+        if !keyword.is_empty()
+            && !settings
+                .blocked_keywords
+                .iter()
+                .any(|k| k.eq_ignore_ascii_case(keyword))
+        {
+            settings.blocked_keywords.push(keyword.to_owned());
+            self.write(&settings)?;
+        }
+        Ok(settings.blocked_keywords)
+    }
+
+    pub fn remove_blocked_keyword(&self, keyword: &str) -> Result<Vec<String>> {
+        let _guard = SETTINGS_WRITE.lock().unwrap();
+        let mut settings = self.load_settings()?;
+        settings
+            .blocked_keywords
+            .retain(|k| !k.eq_ignore_ascii_case(keyword));
+        self.write(&settings)?;
+        Ok(settings.blocked_keywords)
+    }
+
+    /// Reads, changes and saves the settings under the write lock, so
+    /// concurrent saves of other fields are never lost.
+    pub fn modify(&self, change: impl FnOnce(&mut Settings)) -> Result<()> {
+        let _guard = SETTINGS_WRITE.lock().unwrap();
+        let mut settings = self.load_settings()?;
+        change(&mut settings);
+        settings.engine.normalize();
+        settings.interface.normalize();
         self.write(&settings)
     }
 
@@ -263,6 +628,25 @@ mod tests {
     }
 
     #[test]
+    fn twitch_third_party_emotes_defaults_true_and_round_trips() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store {
+            root: root.path().into(),
+        };
+        assert!(store.load_settings().unwrap().twitch_third_party_emotes);
+        fs::write(
+            store.root.join("settings.json"),
+            "{\"twitch_enabled\":true}",
+        )
+        .unwrap();
+        assert!(store.load_settings().unwrap().twitch_third_party_emotes);
+        store.save_twitch_third_party_emotes(false).unwrap();
+        assert!(!store.load_settings().unwrap().twitch_third_party_emotes);
+        store.save_twitch_third_party_emotes(true).unwrap();
+        assert!(store.load_settings().unwrap().twitch_third_party_emotes);
+    }
+
+    #[test]
     fn playback_defaults_migrate_and_preferences_survive_other_settings_writes() {
         use crate::playback_settings::{Codec, Preferences, PreviewQuality, Subtitles};
         let root = tempfile::tempdir().unwrap();
@@ -289,6 +673,7 @@ mod tests {
             previews: false,
             preview_quality: PreviewQuality::Low,
             twitch_preview_quality: crate::playback_settings::TwitchPreviewQuality::High,
+            media_key_next: crate::playback_settings::MediaKeyNext::NextChapter,
         };
         store.save_playback(&preferences).unwrap();
         assert!(store.load_settings().unwrap().bookmarks_enabled);
@@ -474,5 +859,93 @@ mod tests {
         assert!(settings.profiles.is_empty());
         assert_eq!(settings.current_profile, None);
         assert_eq!(store.load().unwrap(), None);
+    }
+
+    #[test]
+    fn blocklist_channels_and_keywords_round_trip_and_deduplicate() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store {
+            root: root.path().into(),
+        };
+        let ch = BlockedChannel {
+            id: "UCabc123".into(),
+            name: "Noisy Channel".into(),
+        };
+        assert_eq!(
+            store.add_blocked_channel(ch.clone()).unwrap(),
+            vec![ch.clone()]
+        );
+        assert_eq!(store.add_blocked_channel(ch.clone()).unwrap().len(), 1);
+        assert_eq!(
+            store.add_blocked_keyword("  Spoiler ").unwrap(),
+            vec!["Spoiler".to_string()]
+        );
+        assert_eq!(store.add_blocked_keyword("spoiler").unwrap().len(), 1);
+
+        let loaded = store.load_settings().unwrap();
+        assert_eq!(loaded.blocked_channels, vec![ch]);
+        assert_eq!(loaded.blocked_keywords, vec!["Spoiler".to_string()]);
+
+        assert!(store.remove_blocked_channel("UCabc123").unwrap().is_empty());
+        assert!(store.remove_blocked_keyword("SPOILER").unwrap().is_empty());
+    }
+
+    #[test]
+    fn nested_settings_default_for_old_files_and_survive_other_writes() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store {
+            root: root.path().into(),
+        };
+        fs::write(store.root.join("settings.json"), "{\"show_shorts\":true}").unwrap();
+        let settings = store.load_settings().unwrap();
+        assert_eq!(settings.engine, EngineSettings::default());
+        assert_eq!(settings.interface, InterfaceSettings::default());
+        assert_eq!(settings.watch, WatchSettings::default());
+        assert!(settings.watch.sync_progress && !settings.watch.hide_watched);
+        assert!(settings.account.refresh_on_launch);
+        assert!(!settings.feed.hide_live_and_premieres);
+        store
+            .modify(|s| {
+                s.engine.hwdec = Hwdec::Vaapi;
+                s.engine.buffer_mb = 999;
+                s.interface.scale_override = Some(1.5);
+                s.interface.accent_index = 99;
+                s.watch.watched_threshold = 75;
+                s.feed.hide_live_and_premieres = true;
+                s.account.refresh_on_launch = false;
+            })
+            .unwrap();
+        store.save_show_shorts(false).unwrap();
+        let saved = store.load_settings().unwrap();
+        assert_eq!(saved.engine.hwdec, Hwdec::Vaapi);
+        assert_eq!(saved.engine.buffer_mb, 150);
+        assert_eq!(saved.interface.scale_override, Some(1.5));
+        assert_eq!(saved.interface.accent_index, 0);
+        assert_eq!(saved.watch.watched_threshold, 75);
+        assert!(saved.feed.hide_live_and_premieres);
+        assert!(!saved.account.refresh_on_launch);
+        assert!(!saved.show_shorts);
+    }
+
+    #[test]
+    fn extra_mpv_options_are_parsed_safely() {
+        let engine = EngineSettings {
+            extra_mpv_options:
+                "--deband=yes vo=gpu 'sub-font=Noto Sans' broken ytdl=yes =x load-scripts=yes"
+                    .into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            engine.extra_options(),
+            vec![
+                ("deband".to_owned(), "yes".to_owned()),
+                ("sub-font".to_owned(), "Noto Sans".to_owned()),
+            ]
+        );
+        let unbalanced = EngineSettings {
+            extra_mpv_options: "a=\"b".into(),
+            ..Default::default()
+        };
+        assert!(unbalanced.extra_options().is_empty());
     }
 }

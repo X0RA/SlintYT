@@ -19,6 +19,11 @@ export component AppWindow inherits Window {
         AppState.player-description = "This is a standalone video details preview.\nA longer description can expand and collapse.\nA third line of mock text.\nMore text to inspect the expanded state.";
         AppState.comments = [{id:"mock",author:"@viewer",initials:"V",text:"11:44 his brain works in such unique ways",metadata:"2 hours ago",likes:"42",can-like:true,replies:3}];
         AppState.recommendations = [{id:"abcdefghijk",title:"A recommended video",channel:"Workshop",initials:"W",metadata:"12K views · 1 day ago",duration:"12:34",thumbnail:@image-url("mock-thumbnail.svg")}];
+        AppState.save-wl-contains = true;
+        AppState.save-playlists = [
+            { id: "PL_rust", title: "Rust & Systems", playlist: true, subscribed: true },
+            { id: "PL_music", title: "Ambient Coding", playlist: true, subscribed: false },
+        ];
     }
     VerticalLayout {
         HorizontalLayout {

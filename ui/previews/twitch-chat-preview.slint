@@ -11,7 +11,7 @@ export component AppWindow inherits Window {
         AppState.chat-error = ""; AppState.chat-busy = false;
         AppState.chat-rows = [
             {id:"wrap",author:"LongUsernameWithThreeBadges",color:#bf94ff,text:"Emotes should wrap at large sizes.",badge-images:[{label:"Moderator",url:"mock"},{label:"Subscriber",url:"mock"},{label:"VIP",url:"mock"}],emotes:[{label:"Emote 1",url:"mock"},{label:"Emote 2",url:"mock"},{label:"Emote 3",url:"mock"},{label:"Emote 4",url:"mock"},{label:"Emote 5",url:"mock"},{label:"Emote 6",url:"mock"},{label:"Emote 7",url:"mock"},{label:"Emote 8",url:"mock"}]},
-            {id:"1",author:"SpeedRunner",color:#bf94ff,time:"0:01:02",text:"What a run! Kappa",badges:"moderator",emotes:[{label:"Kappa",url:"mock"}]},
+            {id:"1",author:"SpeedRunner",color:#bf94ff,time:"0:01:02",text:"What a run! Kappa KEKW catJAM",badges:"moderator",emotes:[{label:"Kappa",url:"mock"},{label:"KEKW",url:"mock"},{label:"catJAM",url:"mock"}]},
             {id:"2",author:"Viewer with a very long display name",color:#73daca,time:"0:01:03",text:"This is a longer message that wraps across several lines so we can check the layout in a narrow chat panel. Hello everyone 👋"},
             {id:"3",author:"Unknown user",color:#bf94ff,time:"0:01:04",text:"A message from an unavailable account."},
             {id:"4",author:"qawas_",color:#ec7676,time:"0:01:05",text:"!dles"},
@@ -32,9 +32,11 @@ export component AppWindow inherits Window {
             Button { text: "Narrow panel"; clicked => { root.narrow = !root.narrow; } }
         }
         HorizontalLayout {
-            Button { text:"Messages"; clicked => { root.populate(); } }
-            Button { text:"Following"; clicked => { root.populate(); AppState.chat-follow = true; AppState.chat-has-earlier = true; } }
-            Button { text:"Reading"; clicked => { root.populate(); AppState.chat-follow = false; AppState.chat-has-earlier = true; } }
+            Button { text:"Messages"; clicked => { AppState.chat-live = false; root.populate(); } }
+            Button { text:"Live chat"; clicked => { AppState.chat-live = true; AppState.chat-follow = true; AppState.chat-has-earlier = false; root.populate(); } }
+            Button { text:"Live paused"; clicked => { AppState.chat-live = true; AppState.chat-follow = false; AppState.chat-has-earlier = false; root.populate(); } }
+            Button { text:"Following"; clicked => { AppState.chat-live = false; root.populate(); AppState.chat-follow = true; AppState.chat-has-earlier = true; } }
+            Button { text:"Reading"; clicked => { AppState.chat-live = false; root.populate(); AppState.chat-follow = false; AppState.chat-has-earlier = true; } }
         }
         HorizontalLayout {
             Button { text:"Loading earlier"; clicked => { root.populate(); AppState.chat-follow = false; AppState.chat-busy = true; } }

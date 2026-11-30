@@ -1,7 +1,7 @@
 import { AppState } from "./state.slint";
 import { AppContent } from "./app-content.slint";
-import { Palette } from "std-widgets.slint";
-export { ChatRow, ChatImage, AppState, BrowserProfile, VideoData, FeedSection, CommentData, Breadcrumb, LinkData, TwitchResult, TwitchRecent, TwitchFollow } from "./state.slint";
+import { ThemeSync } from "./components/theme-sync.slint";
+export { ChapterData, TimelineSegment, ChatRow, ChatImage, AppState, BrowserProfile, VideoData, FeedSection, CommentData, Breadcrumb, LinkData, TwitchResult, TwitchRecent, TwitchFollow, BlockedChannelData } from "./state.slint";
 
 export component AppWindow inherits Window {
     title: "SlintYT";
@@ -15,6 +15,7 @@ export component AppWindow inherits Window {
     always-on-top: AppState.player-pip;
     default-font-family: "sans-serif";
     default-font-size: 14px;
-    init => { Palette.color-scheme = ColorScheme.dark; }
+    // Appearance and accent from Settings → Interface. Dark by default.
+    ThemeSync { mode: AppState.theme-mode; accent: AppState.accent-index; }
     AppContent {}
 }

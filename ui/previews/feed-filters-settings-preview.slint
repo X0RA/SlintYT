@@ -1,0 +1,39 @@
+import { Button, Palette } from "std-widgets.slint";
+import { FeedFiltersSettings } from "../components/feed-filters-settings.slint";
+import { AppState, BlockedChannelData } from "../state.slint";
+export { AppState, BrowserProfile, VideoData, FeedSection, CommentData, Breadcrumb, LinkData, BlockedChannelData } from "../state.slint";
+
+export component AppWindow inherits Window {
+    title: "Feed filters settings preview";
+    width: 720px; height: 520px; background: #0e0e10;
+    in-out property <string> status: "Ready";
+
+    init => {
+        Palette.color-scheme = ColorScheme.dark;
+        AppState.blocked-keywords = ["spoiler", "clickbait", "reaction"];
+        AppState.blocked-channels = [
+            { id: "UC1", name: "Daily Spoilers TV" },
+            { id: "UC2", name: "Algorithm Bait Network" },
+        ];
+    }
+
+    VerticalLayout {
+        padding: 24px; spacing: 16px; alignment: start;
+        HorizontalLayout { spacing: 8px;
+            Button { text: "Populated"; clicked => {
+                AppState.blocked-keywords = ["spoiler", "clickbait"];
+                AppState.blocked-channels = [{ id: "UC1", name: "Daily Spoilers TV" }];
+            } }
+            Button { text: "Empty"; clicked => {
+                AppState.blocked-keywords = [];
+                AppState.blocked-channels = [];
+            } }
+        }
+        Text { text: root.status; color: #a1a1aa; font-size: 13px; }
+        FeedFiltersSettings {
+            add-keyword(kw) => { root.status = "Add keyword: " + kw; }
+            remove-keyword(kw) => { root.status = "Remove keyword: " + kw; }
+            unblock-channel(id) => { root.status = "Unblock channel: " + id; }
+        }
+    }
+}

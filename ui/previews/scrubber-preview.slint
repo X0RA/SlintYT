@@ -1,6 +1,6 @@
 // Regression preview: rounded text layers, pixel geometry and active icons.
 import { Scrubber } from "../components/scrubber.slint";
-export { AppState, BrowserProfile, VideoData, FeedSection, CommentData, Breadcrumb, LinkData } from "../state.slint";
+export { ChapterData, TimelineSegment, AppState, BrowserProfile, VideoData, FeedSection, CommentData, Breadcrumb, LinkData } from "../state.slint";
 export component AppWindow inherits Window {
     title: "Scrubber preview";
     width: 560px; height: 220px; background: #000000;
@@ -9,7 +9,7 @@ export component AppWindow inherits Window {
     private property <float> volume: 37;
     private property <float> hover: -1;
     VerticalLayout { padding: 24px; spacing: 18px;
-        bar := Scrubber { label: "Position"; maximum: 698; value: root.position; buffered: 400; changed(v) => { root.dragging = true; } cancelled => { root.dragging = false; } released(v) => { root.dragging = false; root.position = v; } hovered(v) => { root.hover = v; } hover-left => { root.hover = -1; } }
+        bar := Scrubber { chapters: [{start: 0, end: 90, title: "Intro", label: "0:00"}, {start: 90, end: 698, title: "Workshop", label: "1:30"}]; segments: [{start: 120, end: 175, color: #00d400, label: "sponsor"}]; label: "Position"; maximum: 698; value: root.position; buffered: 400; changed(v) => { root.dragging = true; } cancelled => { root.dragging = false; } released(v) => { root.dragging = false; root.position = v; } hovered(v) => { root.hover = v; } hover-left => { root.hover = -1; } }
         Scrubber { label: "Empty"; maximum: 0; value: 0; }
         HorizontalLayout { alignment: start;
             Scrubber { width: 73px; label: "Volume"; maximum: 100; thickness: 3px; fill: white; knob-always: false; value: root.volume; changed(v) => { root.volume = v; } }

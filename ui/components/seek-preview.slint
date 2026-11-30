@@ -8,10 +8,11 @@ export component SeekPreview {
     in property <int> clip-height;
     in property <bool> ready: false;
     in property <string> time;
+    in property <string> chapter;
     in property <length> frame-height: 144px;
     private property <bool> framed: root.ready && root.clip-height > 0;
     private property <length> frame-width: root.framed ? root.frame-height * root.clip-width / root.clip-height : 0px;
-    private property <length> pill-width: label.preferred-width + 16px;
+    private property <length> pill-width: min(260px, label.preferred-width + 16px);
     private property <length> pill-height: 24px;
     width: max(root.frame-width, root.pill-width);
     height: root.framed ? root.frame-height + 4px + root.pill-height : root.pill-height;
@@ -27,7 +28,7 @@ export component SeekPreview {
     }
     Rectangle {
         x: (parent.width - self.width) / 2; y: parent.height - self.height; width: root.pill-width; height: root.pill-height;
-        background: #000000cc; border-radius: 6px;
-        label := Text { text: root.time; color: white; font-size: 12px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
+        background: #000000cc; border-radius: 6px; clip: true;
+        label := Text { x: 8px; width: parent.width - 16px; height: parent.height; text: root.chapter == "" ? root.time : root.time + "  ·  " + root.chapter; overflow: elide; color: white; font-size: 12px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
     }
 }

@@ -9,7 +9,7 @@ component RailItem inherits Rectangle {
     callback clicked();
     width: 78px; height: 66px;
     accessible-role: button; accessible-label: root.label; accessible-action-default => { root.clicked(); }
-    Rectangle { x: (parent.width - self.width) / 2; y: 4px; width: 52px; height: 32px; border-radius: 17px; background: root.active ? #26262c : touch.has-hover ? Theme.raised : transparent;
+    Rectangle { x: (parent.width - self.width) / 2; y: 4px; width: 52px; height: 32px; border-radius: 17px; background: root.active ? Theme.hover : touch.has-hover ? Theme.raised : transparent;
         Icon { width: 20px; height: 20px; name: root.icon; tint: root.active || touch.has-hover ? Theme.strong : Theme.muted; }
     }
     Text { y: 41px; width: parent.width; text: root.label; font-size: root.label == "Subscriptions" ? 10px : 11px; color: root.active ? Theme.strong : Theme.muted; font-weight: root.active ? 600 : 500; horizontal-alignment: center; }
@@ -37,19 +37,19 @@ export component NavRail inherits Rectangle {
             width: 80px; height: 44px; accessible-role: button; accessible-label: "Sync status"; accessible-description: AppState.sync-title;
             private property <bool> spinning: AppState.sync-running || AppState.refreshing;
             Rectangle {
-                width: 44px; height: 44px; border-radius: 22px; background: AppState.sync-menu-open ? #26262c : refresh-touch.has-hover ? Theme.raised : transparent;
+                width: 44px; height: 44px; border-radius: 22px; background: AppState.sync-menu-open ? Theme.hover : refresh-touch.has-hover ? Theme.raised : transparent;
                 // One turn every 900ms; mod keeps the angle small so the rotation stays smooth over long sessions.
                 Icon { width: 19px; height: 19px; name: "refresh"; tint: refresh-touch.has-hover ? Theme.text : Theme.muted;
                     transform-rotation: refresh.spinning ? mod(animation-tick() / 1ms, 900) / 900 * 360deg : 0deg; }
                 Rectangle { x: 27px; y: 10px; width: 7px; height: 7px; border-radius: 3.5px; border-width: 2px; border-color: Theme.rail;
-                    background: AppState.sync-failed ? #fda4af : AppState.sync-complete ? Theme.success : Theme.subtle; }
+                    background: AppState.sync-failed ? Theme.danger-fg : AppState.sync-complete ? Theme.success : Theme.subtle; }
             }
             refresh-touch := TouchArea { mouse-cursor: pointer; clicked => { root.toggle-sync(); } }
             accessible-action-default => { root.toggle-sync(); }
         }
         account := Rectangle {
             width: 80px; height: 48px; accessible-role: button; accessible-label: "Account menu"; accessible-action-default => { root.toggle-account(); }
-            Rectangle { y: 4px; width: 40px; height: 40px; border-radius: 20px; background: AppState.account-menu-open ? #26262c : Theme.raised; border-width: 1px; border-color: AppState.account-menu-open ? #3a3a42 : Theme.border;
+            Rectangle { y: 4px; width: 40px; height: 40px; border-radius: 20px; background: AppState.account-menu-open ? Theme.hover : Theme.raised; border-width: 1px; border-color: AppState.account-menu-open ? Theme.border-strong : Theme.border;
                 Text { text: AppState.account-initial; font-size: 14px; font-weight: 600; color: Theme.text; horizontal-alignment: center; vertical-alignment: center; }
                 if AppState.account-avatar != "" : Avatar { width: parent.width - 2px; initials: AppState.account-initial; tone: Theme.raised; url: AppState.account-avatar; accessible-role: none; }
             }

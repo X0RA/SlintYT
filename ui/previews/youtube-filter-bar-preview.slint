@@ -1,0 +1,42 @@
+import { Button, Palette } from "std-widgets.slint";
+import { YoutubeFilterBar } from "../components/youtube-filter-bar.slint";
+import { AppState } from "../state.slint";
+export { AppState, BrowserProfile, VideoData, FeedSection, CommentData, Breadcrumb, LinkData, BlockedChannelData } from "../state.slint";
+
+export component AppWindow inherits Window {
+    title: "YouTube filter bar preview";
+    width: 960px; height: 260px; background: #0e0e10;
+    in-out property <string> status: "Default filters";
+
+    init => {
+        Palette.color-scheme = ColorScheme.dark;
+    }
+
+    VerticalLayout {
+        padding: 24px; spacing: 16px; alignment: start;
+        HorizontalLayout { spacing: 8px;
+            Button { text: "Set active filters"; clicked => {
+                AppState.search-date = 3;
+                AppState.search-duration = 2;
+                AppState.search-type = 1;
+                AppState.search-sort = 2;
+                root.status = "Active: This week · 4-20 min · Video · View count";
+            } }
+            Button { text: "Clear"; clicked => {
+                AppState.search-date = 0;
+                AppState.search-duration = 0;
+                AppState.search-type = 0;
+                AppState.search-sort = 0;
+                root.status = "Default filters";
+            } }
+        }
+        YoutubeFilterBar {
+            filters-changed => { root.status = "Filters changed: date=" + AppState.search-date + " dur=" + AppState.search-duration + " type=" + AppState.search-type + " sort=" + AppState.search-sort; }
+            reset => {
+                AppState.search-date = 0; AppState.search-duration = 0; AppState.search-type = 0; AppState.search-sort = 0;
+                root.status = "Reset to defaults";
+            }
+        }
+        Text { text: root.status; color: #a1a1aa; font-size: 13px; }
+    }
+}

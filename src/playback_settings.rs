@@ -52,6 +52,20 @@ pub enum TwitchPreviewQuality {
 pub const TWITCH_PREVIEW_QUALITIES: [TwitchPreviewQuality; 2] =
     [TwitchPreviewQuality::Low, TwitchPreviewQuality::High];
 
+/// What the media keys' Next and Previous do.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MediaKeyNext {
+    #[default]
+    Skip10s,
+    NextVideo,
+    NextChapter,
+}
+pub const MEDIA_KEY_NEXTS: [MediaKeyNext; 3] = [
+    MediaKeyNext::Skip10s,
+    MediaKeyNext::NextVideo,
+    MediaKeyNext::NextChapter,
+];
+
 #[derive(Clone)]
 pub struct StreamSelection {
     pub format: String,
@@ -88,6 +102,7 @@ pub struct Preferences {
     pub previews: bool,
     pub preview_quality: PreviewQuality,
     pub twitch_preview_quality: TwitchPreviewQuality,
+    pub media_key_next: MediaKeyNext,
 }
 
 impl Default for Preferences {
@@ -103,6 +118,7 @@ impl Default for Preferences {
             previews: true,
             preview_quality: PreviewQuality::High,
             twitch_preview_quality: TwitchPreviewQuality::Low,
+            media_key_next: MediaKeyNext::Skip10s,
         }
     }
 }
@@ -209,6 +225,12 @@ impl Preferences {
                 .position(|v| v == &self.twitch_preview_quality)
                 .unwrap_or(0) as i32,
         );
+        state.set_playback_media_key_next(
+            MEDIA_KEY_NEXTS
+                .iter()
+                .position(|v| v == &self.media_key_next)
+                .unwrap_or(0) as i32,
+        );
     }
 
     /// Position among the storyboard levels, which are also sharpest first.
@@ -240,6 +262,7 @@ impl Preferences {
             7 if index <= 1 => self.previews = index == 1,
             8 => self.preview_quality = *PREVIEW_QUALITIES.get(index)?,
             9 => self.twitch_preview_quality = *TWITCH_PREVIEW_QUALITIES.get(index)?,
+            10 => self.media_key_next = *MEDIA_KEY_NEXTS.get(index)?,
             _ => return None,
         }
         Some(())

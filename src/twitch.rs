@@ -16,6 +16,8 @@ use std::{
 use tokio::sync::Mutex;
 
 pub mod chat;
+pub mod emotes;
+pub mod live_chat;
 
 const OPERATIONS_URL: &str = "https://raw.githubusercontent.com/DmitryScaletta/twitch-gql-queries/main/packages/typescript/src/generated/operations-all.generated.ts";
 const GQL_URL: &str = "https://gql.twitch.tv/gql";
@@ -24,7 +26,12 @@ const CLIENT_ID: &str = "kd1unb4b3q4t58fwlpcbzcbnm76a8fp";
 const SEARCH_OPERATION: &str = "SearchResultsPage_SearchResults";
 const VIDEOS_OPERATION: &str = "FilterableVideoTower_Videos";
 const ABOUT_OPERATION: &str = "ChannelRoot_AboutPanel";
+const LIVE_OPERATION: &str = "UseLive";
+const STREAM_METADATA_OPERATION: &str = "StreamMetadata";
+const CLIPS_OPERATION: &str = "ClipsCards__User";
+const CHANNEL_SHELL_OPERATION: &str = "ChannelShell";
 const VIDEO_PAGE: u32 = 50;
+const CLIPS_PAGE: u32 = 30;
 /// Follows show "30+ new videos" past this many.
 pub const LATEST_PAGE: u32 = 30;
 const OPERATIONS_LIMIT: usize = 8 * 1024 * 1024;
@@ -32,6 +39,7 @@ const RESPONSE_LIMIT: usize = 4 * 1024 * 1024;
 /// Rejected hashes trigger at most one GitHub check in this many seconds.
 const CHECK_INTERVAL: u64 = 10 * 60;
 const SEARCH_TTL: u64 = 15 * 60;
+const LIVE_TTL: u64 = 60;
 const UNAVAILABLE: &str = "Twitch search is unavailable right now. Its API changed and no updated query list is published yet.";
 static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -63,6 +71,7 @@ pub enum VideoKind {
     PastBroadcast,
     Highlight,
     Upload,
+    Clip,
 }
 
 impl VideoKind {
@@ -70,6 +79,7 @@ impl VideoKind {
         match index {
             1 => Self::Highlight,
             2 => Self::Upload,
+            3 => Self::Clip,
             _ => Self::PastBroadcast,
         }
     }
@@ -80,6 +90,7 @@ impl VideoKind {
             Self::PastBroadcast => "Broadcast",
             Self::Highlight => "Highlight",
             Self::Upload => "Upload",
+            Self::Clip => "Clip",
         }
     }
 
@@ -88,6 +99,7 @@ impl VideoKind {
             Self::PastBroadcast => "ARCHIVE",
             Self::Highlight => "HIGHLIGHT",
             Self::Upload => "UPLOAD",
+            Self::Clip => "ARCHIVE",
         }
     }
 }
@@ -122,6 +134,18 @@ pub struct SearchResult {
 pub struct UserInfo {
     pub description: String,
     pub followers: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveStreamInfo {
+    pub is_live: bool,
+    pub title: String,
+    pub game: String,
+    pub viewers: u64,
+    #[allow(dead_code)]
+    pub thumbnail_url: String,
+    #[allow(dead_code)]
+    pub user_id: String,
 }
 
 /// `total` is how many matches search found overall, when it says.
@@ -247,6 +271,95 @@ impl Client {
             json!({ "channelLogin": login, "skipSchedule": true, "includeIsDJ": false });
         self.cached("user-v1", login, ABOUT_OPERATION, &variables, parse_user)
             .await
+    }
+
+    pub async fn user_clips(
+        &self,
+        login: &str,
+        sort: i32,
+        cursor: Option<&str>,
+    ) -> Result<SearchPage> {
+        let filter = match sort {
+            1 => "LAST_MONTH",
+            2 => "ALL_TIME",
+            3 => "LAST_DAY",
+            _ => "LAST_WEEK",
+        };
+        let key = format!("{login}\0{filter}\0{}", cursor.unwrap_or_default());
+        let mut variables = json!({
+            "login": login,
+            "limit": CLIPS_PAGE,
+            "criteria": { "filter": filter },
+        });
+        if let Some(cursor) = cursor {
+            variables["cursor"] = cursor.into();
+        }
+        self.cached("clips-v1", &key, CLIPS_OPERATION, &variables, parse_clips)
+            .await
+    }
+
+    /// Checks whether a channel is live using persisted GQL operations `UseLive`
+    /// and `StreamMetadata`.
+    pub async fn live_status(&self, login: &str) -> Result<LiveStreamInfo> {
+        let key = login.to_lowercase();
+        let cache = crate::cache::Cache::new("twitch");
+        if let Some(cache) = &cache
+            && let Some(info) = cache.get::<LiveStreamInfo>("live-v1", &key).await
+        {
+            return Ok(info);
+        }
+        let vars = json!({ "channelLogin": key });
+        let use_live = self.query(LIVE_OPERATION, &vars).await.ok();
+        let maybe_live = use_live
+            .as_ref()
+            .is_none_or(|data| data["user"]["stream"].is_object());
+        let metadata = if maybe_live {
+            self.query(STREAM_METADATA_OPERATION, &vars).await.ok()
+        } else {
+            None
+        };
+        if use_live.is_none() && metadata.is_none() {
+            bail!("Could not check live status for {login}.");
+        }
+        let info = parse_live_status(use_live.as_ref(), metadata.as_ref(), &key);
+        if let Some(cache) = cache {
+            cache.put("live-v1", &key, &info, LIVE_TTL);
+        }
+        Ok(info)
+    }
+
+    /// Resolves a channel login to its numeric Twitch user ID.
+    pub async fn channel_user_id(&self, login: &str) -> Result<String> {
+        let key = login.to_lowercase();
+        let cache = crate::cache::Cache::new("twitch");
+        if let Some(cache) = &cache
+            && let Some(id) = cache.get::<String>("userid-v1", &key).await
+            && !id.is_empty()
+        {
+            return Ok(id);
+        }
+        let id = match self
+            .query(CHANNEL_SHELL_OPERATION, &json!({ "login": key }))
+            .await
+        {
+            Ok(data) => text(&data["userOrError"]["id"]),
+            Err(_) => String::new(),
+        };
+        let id = if !id.is_empty() {
+            id
+        } else {
+            let data = self
+                .query(LIVE_OPERATION, &json!({ "channelLogin": key }))
+                .await?;
+            text(&data["user"]["id"])
+        };
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+            bail!("Could not resolve Twitch user ID for {login}.");
+        }
+        if let Some(cache) = cache {
+            cache.put("userid-v1", &key, &id, crate::cache::DAY);
+        }
+        Ok(id)
     }
 
     async fn cached<T: Serialize + DeserializeOwned>(
@@ -513,6 +626,149 @@ fn parse_user(data: &Value) -> Result<UserInfo> {
         description: text(&user["description"]),
         followers: followers(user["followers"]["totalCount"].as_u64().unwrap_or(0)),
     })
+}
+
+fn parse_live_status(
+    use_live: Option<&Value>,
+    metadata: Option<&Value>,
+    login: &str,
+) -> LiveStreamInfo {
+    let meta_user = metadata.map(|d| &d["user"]);
+    let live_user = use_live.map(|d| &d["user"]);
+    let meta_stream = meta_user.map(|u| &u["stream"]).filter(|s| s.is_object());
+    let live_stream = live_user.map(|u| &u["stream"]).filter(|s| s.is_object());
+    let is_live = meta_stream.is_some() || live_stream.is_some();
+    let user_id = meta_user
+        .and_then(|u| u["id"].as_str())
+        .or_else(|| live_user.and_then(|u| u["id"].as_str()))
+        .unwrap_or_default()
+        .to_owned();
+    if !is_live {
+        return LiveStreamInfo {
+            is_live: false,
+            user_id,
+            ..LiveStreamInfo::default()
+        };
+    }
+    let title = meta_stream
+        .and_then(|s| s["title"].as_str())
+        .or_else(|| meta_user.and_then(|u| u["lastBroadcast"]["title"].as_str()))
+        .or_else(|| meta_user.and_then(|u| u["broadcastSettings"]["title"].as_str()))
+        .or_else(|| live_stream.and_then(|s| s["title"].as_str()))
+        .unwrap_or_default()
+        .to_owned();
+    let game = meta_stream
+        .and_then(|s| {
+            s["game"]["displayName"]
+                .as_str()
+                .or_else(|| s["game"]["name"].as_str())
+        })
+        .or_else(|| {
+            live_stream.and_then(|s| {
+                s["game"]["displayName"]
+                    .as_str()
+                    .or_else(|| s["game"]["name"].as_str())
+            })
+        })
+        .unwrap_or_default()
+        .to_owned();
+    let viewers = meta_stream
+        .and_then(|s| s["viewersCount"].as_u64())
+        .or_else(|| live_stream.and_then(|s| s["viewersCount"].as_u64()))
+        .unwrap_or(0);
+    let thumbnail_url = meta_stream
+        .and_then(|s| s["previewImageURL"].as_str())
+        .map(expand_thumbnail)
+        .unwrap_or_else(|| {
+            format!(
+                "https://static-cdn.jtvnw.net/previews-ttv/live_user_{}-320x180.jpg",
+                login.to_lowercase()
+            )
+        });
+    LiveStreamInfo {
+        is_live: true,
+        title,
+        game,
+        viewers,
+        thumbnail_url,
+        user_id,
+    }
+}
+
+fn parse_clips(data: &Value) -> Result<SearchPage> {
+    let user = &data["user"];
+    if user.is_null() {
+        bail!("This Twitch user could not be found.");
+    }
+    let clips = &user["clips"];
+    let edges = clips["edges"]
+        .as_array()
+        .context("Twitch sent an unexpected clip list.")?;
+    let cursor = edges
+        .last()
+        .filter(|_| clips["pageInfo"]["hasNextPage"] == true)
+        .and_then(|edge| edge["cursor"].as_str())
+        .map(str::to_owned);
+    let results = edges
+        .iter()
+        .filter_map(|edge| clip_result(&edge["node"]))
+        .collect();
+    Ok(SearchPage {
+        results,
+        cursor,
+        total: None,
+    })
+}
+
+fn clip_result(item: &Value) -> Option<SearchResult> {
+    let slug = item["slug"].as_str().filter(|slug| !slug.is_empty())?;
+    let views = item["viewCount"].as_u64().unwrap_or(0);
+    let created = item["createdAt"].as_str().unwrap_or_default();
+    let date = created.get(..10).unwrap_or_default().to_owned();
+    let game = item["game"]["displayName"]
+        .as_str()
+        .or_else(|| item["game"]["name"].as_str())
+        .unwrap_or_default()
+        .to_owned();
+    let parts = [
+        (!game.is_empty()).then(|| game.clone()),
+        Some(format!(
+            "{} {}",
+            compact(views),
+            if views == 1 { "view" } else { "views" }
+        )),
+        (!date.is_empty()).then(|| date.clone()),
+    ];
+    let seconds = item["durationSeconds"].as_u64().unwrap_or(0);
+    let subtitle = item["broadcaster"]["displayName"]
+        .as_str()
+        .or_else(|| item["curator"]["displayName"].as_str())
+        .unwrap_or_default()
+        .to_owned();
+    Some(SearchResult {
+        id: format!("twitch-clip:{slug}"),
+        title: text(&item["title"]),
+        subtitle,
+        avatar: text(&item["broadcaster"]["profileImageURL"]),
+        metadata: parts.into_iter().flatten().collect::<Vec<_>>().join(" · "),
+        duration: clock(seconds),
+        picture: text(&item["thumbnailURL"]),
+        count: views,
+        seconds,
+        date,
+        game,
+        channel: text(&item["broadcaster"]["login"]),
+        published_at: timestamp(created).unwrap_or(0),
+        kind: VideoKind::Clip.label().into(),
+    })
+}
+
+pub fn viewers(count: u64) -> String {
+    if count == 0 {
+        String::new()
+    } else {
+        compact(count)
+    }
 }
 
 pub fn followers(count: u64) -> String {
@@ -899,5 +1155,77 @@ mod tests {
         assert_eq!(compact(2_075_647), "2.1M");
         assert_eq!(clock(59), "0:59");
         assert_eq!(clock(3661), "1:01:01");
+        assert_eq!(viewers(0), "");
+        assert_eq!(viewers(12_500), "12.5K");
+    }
+
+    #[test]
+    fn parses_live_status_and_offline_channels() {
+        let live = json!({ "user": { "id": "42", "stream": { "id": "999" } } });
+        let meta = json!({
+            "user": {
+                "id": "42",
+                "lastBroadcast": { "title": "Marathon stream" },
+                "stream": {
+                    "id": "999",
+                    "viewersCount": 14320,
+                    "game": { "displayName": "Celeste" }
+                }
+            }
+        });
+        let info = parse_live_status(Some(&live), Some(&meta), "Runner");
+        assert!(info.is_live);
+        assert_eq!(info.user_id, "42");
+        assert_eq!(info.title, "Marathon stream");
+        assert_eq!(info.game, "Celeste");
+        assert_eq!(info.viewers, 14320);
+        assert_eq!(
+            info.thumbnail_url,
+            "https://static-cdn.jtvnw.net/previews-ttv/live_user_runner-320x180.jpg"
+        );
+
+        let offline = json!({ "user": { "id": "42", "stream": null } });
+        let info = parse_live_status(Some(&offline), None, "runner");
+        assert!(!info.is_live);
+        assert_eq!(info.user_id, "42");
+    }
+
+    #[test]
+    fn parses_clips_cards_and_pagination() {
+        let data = json!({
+            "user": {
+                "clips": {
+                    "pageInfo": { "hasNextPage": true },
+                    "edges": [{
+                        "cursor": "clip-cursor-1",
+                        "node": {
+                            "slug": "AmazingClip-xyz123",
+                            "title": "Insane clutch",
+                            "viewCount": 5400,
+                            "durationSeconds": 32,
+                            "createdAt": "2026-11-05T10:00:00Z",
+                            "thumbnailURL": "https://static-cdn.jtvnw.net/clip-preview.jpg",
+                            "game": { "displayName": "Counter-Strike 2" },
+                            "broadcaster": {
+                                "login": "shroud",
+                                "displayName": "shroud",
+                                "profileImageURL": "https://static-cdn.jtvnw.net/avatar.png"
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+        let page = parse_clips(&data).unwrap();
+        assert_eq!(page.cursor.as_deref(), Some("clip-cursor-1"));
+        assert_eq!(page.results.len(), 1);
+        let clip = &page.results[0];
+        assert_eq!(clip.id, "twitch-clip:AmazingClip-xyz123");
+        assert_eq!(clip.title, "Insane clutch");
+        assert_eq!(clip.duration, "0:32");
+        assert_eq!(clip.kind, "Clip");
+        assert_eq!(clip.game, "Counter-Strike 2");
+        assert_eq!(clip.metadata, "Counter-Strike 2 · 5.4K views · 2026-11-05");
+        assert!(parse_clips(&json!({ "user": null })).is_err());
     }
 }

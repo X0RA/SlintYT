@@ -1,22 +1,42 @@
 import { TwitchLanding } from "../components/twitch-landing.slint";
 import { AppState } from "../state.slint";
-import { Button } from "std-widgets.slint";
+import { Button, ScrollView } from "std-widgets.slint";
 export { AppState, BrowserProfile, VideoData, FeedSection, CommentData, Breadcrumb, LinkData, TwitchResult, TwitchRecent, TwitchFollow } from "../state.slint";
 export component AppWindow inherits Window {
-    title: "Twitch landing preview"; preferred-width: 900px; height: 650px; background: #0e0e10;
+    title: "Twitch landing preview"; preferred-width: 960px; height: 760px; background: #0e0e10;
     function full() {
-        AppState.twitch-following-list = [{ login: "runner", name: "A channel with a very long display name", initials: "RU", status: "4 new videos", fresh: true }, { login: "other", name: "Other", initials: "OT", status: "Up to date" }];
+        AppState.twitch-following-list = [
+            { login: "shroud", name: "shroud", initials: "SH", status: "Up to date", live: true, live-title: "Ranked grind with the squad", live-game: "Counter-Strike 2", viewers: "24.8K" },
+            { login: "runner", name: "A channel with a very long display name", initials: "RU", status: "4 new videos", fresh: true },
+            { login: "other", name: "Other", initials: "OT", status: "Up to date" }
+        ];
         AppState.twitch-following-total = 12;
+        AppState.twitch-following-feed = [
+            { id: "101", title: "Latest broadcast from followed channel", channel: "GamesDoneQuick", stats: "8.2K views · 3 hours ago", game: "Celeste", duration: "2:14:05", initials: "GD", tone: #4b3ab3 },
+            { id: "102", title: "Morning variety stream and roguelikes", channel: "Northernlion", stats: "42K views · 5 hours ago", game: "Balatro", duration: "4:12:18", initials: "N", tone: #645239 },
+            { id: "103", title: "Late night speedrun practice", channel: "Runner", stats: "1.9K views · 1 day ago", game: "Hollow Knight", duration: "1:05:44", initials: "RU", tone: #3b4a63 }
+        ];
+        AppState.twitch-following-feed-total = 18;
+        AppState.twitch-watched = [
+            { id: "55", title: "Recently watched speedrun marathon highlight", channel: "GamesDoneQuick", stats: "12.5K views · 2 days ago", game: "Celeste", duration: "1:50:31", initials: "GD", tone: #4b3ab3 }
+        ];
         AppState.twitch-bookmarks = [{ id: "42", title: "A very long broadcast title with world record attempts and more", channel: "GamesDoneQuick", stats: "12.5K views · 2 days ago", game: "Celeste", duration: "1:50:31", initials: "GD", tone: #4b3ab3 },{ id: "42", title: "A very long broadcast title with world record attempts and more", channel: "GamesDoneQuick", stats: "12.5K views · 2 days ago", game: "Celeste", duration: "1:50:31", initials: "GD", tone: #4b3ab3 },{ id: "42", title: "A very long broadcast title with world record attempts and more", channel: "GamesDoneQuick", stats: "12.5K views · 2 days ago", game: "Celeste", duration: "1:50:31", initials: "GD", tone: #4b3ab3 }];
     }
     init => { root.full(); }
-    VerticalLayout { padding: 20px;
-        TwitchLanding {}
-        Rectangle { vertical-stretch: 1; }
+    VerticalLayout { padding: 20px; spacing: 12px;
+        scroll := ScrollView {
+            vertical-stretch: 1;
+            horizontal-scrollbar-policy: always-off;
+            VerticalLayout {
+                width: scroll.visible-width;
+                alignment: start;
+                TwitchLanding {}
+            }
+        }
         HorizontalLayout {
             Button { text: "Full"; clicked => { root.full(); } }
-            Button { text: "Single bookmark"; clicked => { AppState.twitch-bookmarks = [{ id: "single", title: "A very long single bookmarked broadcast title that should elide", channel: "Northernlion", stats: "135.7K views", duration: "4:59:41", initials: "N", tone: #645239 }]; } }
-            Button { text: "Empty"; clicked => { AppState.twitch-following-list = []; AppState.twitch-following-total = 0; AppState.twitch-bookmarks = []; } }
+            Button { text: "Single bookmark"; clicked => { AppState.twitch-following-feed = []; AppState.twitch-watched = []; AppState.twitch-bookmarks = [{ id: "single", title: "A very long single bookmarked broadcast title that should elide", channel: "Northernlion", stats: "135.7K views", duration: "4:59:41", initials: "N", tone: #645239 }]; } }
+            Button { text: "Empty"; clicked => { AppState.twitch-following-list = []; AppState.twitch-following-total = 0; AppState.twitch-following-feed = []; AppState.twitch-following-feed-total = 0; AppState.twitch-watched = []; AppState.twitch-watched-filter = ""; AppState.twitch-bookmarks = []; } }
         }
     }
 }

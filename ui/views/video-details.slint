@@ -1,6 +1,7 @@
 import { BookmarkButton } from "../components/bookmark-button.slint";
 import { Spinner, ScrollView } from "std-widgets.slint";
 import { PillInput } from "../components/pill-input.slint";
+import { Choice } from "../components/choice.slint";
 import { MenuItem, MenuSurface } from "../components/menu-item.slint";
 import { Theme } from "../theme.slint";
 import { AppState } from "../state.slint";
@@ -14,6 +15,9 @@ export component VideoDetails inherits Rectangle {
     play-comment-timestamp(link) => { AppState.play-comment-timestamp(link); }
     private property <bool> expanded: false;
     private property <bool> save-open: false;
+    private property <bool> new-playlist-open: false;
+    private property <string> new-playlist-title;
+    private property <int> new-playlist-privacy: 0;
     private property <int> columns: max(1, min(4, floor((root.width + 20px) / 310px)));
     min-width: 0px;
     min-height: layout.preferred-height;
@@ -40,7 +44,11 @@ export component VideoDetails inherits Rectangle {
             ActionButton { height: 36px; text: AppState.player-subscribed ? "Subscribed" : "Subscribe"; primary: !AppState.player-subscribed; active: AppState.player-subscribed; enabled: AppState.player-channel-id != "" && !AppState.action-busy; clicked => { AppState.toggle-subscription(AppState.player-channel-id,!AppState.player-subscribed); } }
             Rectangle { horizontal-stretch: 1; }
             ActionButton { height: 40px; icon-size: 18px; tip: "Like"; icon: "like"; text: root.width > (AppState.bookmarks-enabled ? 1000px : 700px) ? "Like" : ""; active: AppState.player-liked; enabled: !AppState.action-busy; clicked => { AppState.toggle-like(); } }
-            ActionButton { height: 40px; icon-size: 18px; tip: "Save"; icon: "save"; text: root.width > (AppState.bookmarks-enabled ? 1000px : 700px) ? "Save" : ""; active: root.save-open; clicked => { root.save-open = !root.save-open; } }
+            ActionButton { height: 40px; icon-size: 18px; tip: "Save"; icon: "save"; text: root.width > (AppState.bookmarks-enabled ? 1000px : 700px) ? "Save" : ""; active: root.save-open; clicked => {
+                root.save-open = !root.save-open;
+                root.new-playlist-open = false;
+                if root.save-open { AppState.open-save-menu(); }
+            } }
             if AppState.bookmarks-enabled : BookmarkButton { video-id: AppState.player-video-id; show-label: root.width > 1000px; }
             ActionButton { height: 40px; icon-size: 18px; tip: "Copy link"; icon: "link"; text: root.width > (AppState.bookmarks-enabled ? 1000px : 700px) ? "Copy link" : ""; clicked => { AppState.copy-link("https://www.youtube.com/watch?v=" + AppState.player-video-id); } }
         }
@@ -116,13 +124,49 @@ export component VideoDetails inherits Rectangle {
         TouchArea { clicked => { root.save-open = false; } }
         MenuSurface {
             x: max(12px,parent.width - self.width - (root.width < 700px ? 16px : 36px)); y: 90px;
-            width: min(280px,parent.width - 24px); height: min(360px, save-layout.preferred-height);
+            width: min(300px,parent.width - 24px); height: min(420px, save-layout.preferred-height);
             clip: true;
             TouchArea {}
             ScrollView { horizontal-scrollbar-policy: always-off;
-                save-layout := VerticalLayout { padding: 6px; spacing: 0px;
-                    MenuItem { text: "Watch later"; icon: "clock"; clicked => { AppState.save-video("WL"); root.save-open = false; } }
-                    for item in AppState.save-playlists : MenuItem { text: item.title; icon: "playlist"; clicked => { AppState.save-video(item.id); root.save-open = false; } }
+                save-layout := VerticalLayout { padding: 6px; spacing: 2px;
+                    if AppState.save-menu-loading : Text { height: 28px; x: 12px; text: "Checking playlists…"; color: Theme.subtle; font-size: 11px; vertical-alignment: center; }
+                    MenuItem { text: "Watch later"; icon: "clock"; checked: AppState.save-wl-contains; enabled: !AppState.action-busy; clicked => { AppState.toggle-save-video("WL", AppState.save-wl-contains); } }
+                    for item in AppState.save-playlists : MenuItem { text: item.title; icon: "playlist"; checked: item.subscribed; enabled: !AppState.action-busy; clicked => { AppState.toggle-save-video(item.id, item.subscribed); } }
+                    Rectangle { height: 9px; Rectangle { x: 8px; y: 4px; width: parent.width - 16px; height: 1px; background: #26262c; } }
+                    if !root.new-playlist-open : MenuItem { text: "+ New playlist"; icon: "playlist"; clicked => { root.new-playlist-open = true; root.new-playlist-title = ""; root.new-playlist-privacy = 0; } }
+                    if root.new-playlist-open : VerticalLayout {
+                        padding: 8px; spacing: 8px;
+                        PillInput {
+                            height: 36px; placeholder: "Playlist name…";
+                            text <=> root.new-playlist-title;
+                            accepted(t) => {
+                                if t != "" {
+                                    AppState.create-playlist(t, root.new-playlist-privacy, AppState.player-video-id);
+                                    root.new-playlist-title = "";
+                                    root.new-playlist-open = false;
+                                    root.save-open = false;
+                                }
+                            }
+                        }
+                        HorizontalLayout { spacing: 6px; cross-axis-alignment: center;
+                            Choice {
+                                label: "Privacy";
+                                options: ["Private", "Unlisted", "Public"];
+                                current-index <=> root.new-playlist-privacy;
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                            ActionButton {
+                                height: 34px; text: "Create"; primary: true;
+                                enabled: root.new-playlist-title != "" && !AppState.action-busy;
+                                clicked => {
+                                    AppState.create-playlist(root.new-playlist-title, root.new-playlist-privacy, AppState.player-video-id);
+                                    root.new-playlist-title = "";
+                                    root.new-playlist-open = false;
+                                    root.save-open = false;
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

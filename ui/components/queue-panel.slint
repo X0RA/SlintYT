@@ -1,0 +1,146 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { AppState, VideoData } from "../state.slint";
+import { ActionButton } from "action-button.slint";
+import { Icon } from "icon.slint";
+
+component SmallIconButton inherits Rectangle {
+    in property <string> icon;
+    in property <string> tip;
+    in property <bool> enabled: true;
+    in property <angle> rotation: 0deg;
+    callback clicked();
+    width: 28px; height: 28px; border-radius: 14px;
+    opacity: root.enabled ? 1 : 0.35;
+    background: touch.has-hover && root.enabled ? #ffffff1a : transparent;
+    accessible-role: button; accessible-label: root.tip; accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+    Icon { name: root.icon; width: 14px; height: 14px; tint: touch.has-hover && root.enabled ? Theme.strong : Theme.muted; transform-rotation: root.rotation; }
+    touch := TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => { root.clicked(); } }
+}
+
+// Right-hand playback queue drawer shown inside VideoPlayer.
+export component QueuePanel inherits Rectangle {
+    in property <[VideoData]> items: AppState.queue-items;
+    in property <int> current-index: AppState.queue-index;
+    callback play(int);
+    callback remove(int);
+    callback reorder(int, int);
+    callback clear();
+    callback close();
+    play(idx) => { AppState.queue-play(idx); }
+    remove(idx) => { AppState.queue-remove(idx); }
+    reorder(from, to) => { AppState.queue-reorder(from, to); }
+    clear => { AppState.queue-clear(); }
+    close => { AppState.queue-panel-open = false; }
+
+    private property <int> upcoming-count: root.current-index >= 0 ? max(0, root.items.length - root.current-index - 1) : root.items.length;
+
+    background: Theme.surface;
+    border-width: 1px;
+    border-color: Theme.line;
+    clip: true;
+
+    VerticalLayout {
+        padding: 0px; spacing: 0px;
+        // Header
+        Rectangle {
+            height: 56px;
+            HorizontalLayout {
+                padding-left: 16px; padding-right: 10px; spacing: 8px; cross-axis-alignment: center;
+                VerticalLayout {
+                    horizontal-stretch: 1; alignment: center; spacing: 2px;
+                    Text { text: "Up next"; color: Theme.strong; font-size: 15px; font-weight: 600; }
+                    Text {
+                        text: root.items.length == 0 ? "Queue is empty" : root.upcoming-count == 0 ? "No upcoming videos" : root.upcoming-count + (root.upcoming-count == 1 ? " upcoming" : " upcoming");
+                        color: Theme.subtle; font-size: 12px;
+                    }
+                }
+                if root.upcoming-count > 0 : ActionButton {
+                    height: 32px; text: "Clear"; quiet: true;
+                    clicked => { root.clear(); }
+                }
+                SmallIconButton { icon: "close"; tip: "Close queue"; clicked => { root.close(); } }
+            }
+            Rectangle { y: parent.height - 1px; width: parent.width; height: 1px; background: Theme.line; }
+        }
+
+        if root.items.length == 0 : Rectangle {
+            vertical-stretch: 1;
+            VerticalLayout {
+                alignment: center; padding: 24px; spacing: 8px;
+                HorizontalLayout { alignment: center; Icon { name: "queue"; width: 28px; height: 28px; tint: Theme.subtle; } }
+                Text { text: "Your queue is empty"; color: Theme.text; font-size: 14px; font-weight: 600; horizontal-alignment: center; }
+                Text { text: "Right-click any video card to play next or add to queue."; color: Theme.subtle; font-size: 12px; horizontal-alignment: center; wrap: word-wrap; }
+            }
+        }
+
+        if root.items.length > 0 : ScrollView {
+            vertical-stretch: 1;
+            horizontal-scrollbar-policy: always-off;
+            VerticalLayout {
+                padding: 8px; spacing: 4px; alignment: start;
+                for item[index] in root.items : row := Rectangle {
+                    private property <bool> is-current: index == root.current-index;
+                    height: 64px;
+                    border-radius: 10px;
+                    background: self.is-current ? #ff5a3c1f : row-touch.has-hover ? Theme.raised : transparent;
+                    border-width: self.is-current ? 1px : 0px;
+                    border-color: #ff5a3c55;
+
+                    row-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.play(index); }
+                    }
+
+                    HorizontalLayout {
+                        padding-left: 8px; padding-right: 6px; spacing: 8px; cross-axis-alignment: center;
+                        // Thumbnail
+                        Rectangle {
+                            width: 80px; height: 45px; border-radius: 6px; clip: true; background: Theme.raised;
+                            if item.thumbnail.width > 0 : Image { width: parent.width; height: parent.height; source: item.thumbnail; image-fit: cover; }
+                            if item.thumbnail.width == 0 : Icon { name: "play"; width: 16px; height: 16px; tint: Theme.subtle; }
+                            if item.duration != "" : Rectangle {
+                                x: parent.width - self.width - 4px; y: parent.height - self.height - 4px;
+                                width: dur.preferred-width + 8px; height: 16px; border-radius: 4px; background: #0a0a0bd8;
+                                dur := Text { text: item.duration; color: white; font-size: 10px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
+                            }
+                        }
+                        // Title + channel
+                        VerticalLayout {
+                            horizontal-stretch: 1; alignment: center; spacing: 2px;
+                            Text {
+                                text: item.title;
+                                color: row.is-current ? Theme.accent : Theme.strong;
+                                font-size: 12.5px; font-weight: row.is-current ? 600 : 500;
+                                overflow: elide;
+                            }
+                            Text {
+                                text: row.is-current ? "Now playing" + (item.channel != "" ? " · " + item.channel : "") : item.channel;
+                                color: Theme.subtle; font-size: 11px; overflow: elide;
+                            }
+                        }
+                        // Reorder & remove controls
+                        HorizontalLayout {
+                            spacing: 0px; cross-axis-alignment: center;
+                            SmallIconButton {
+                                icon: "down"; rotation: 180deg; tip: "Move up";
+                                enabled: index > 0;
+                                clicked => { root.reorder(index, index - 1); }
+                            }
+                            SmallIconButton {
+                                icon: "down"; tip: "Move down";
+                                enabled: index + 1 < root.items.length;
+                                clicked => { root.reorder(index, index + 1); }
+                            }
+                            SmallIconButton {
+                                icon: "close"; tip: "Remove from queue";
+                                clicked => { root.remove(index); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

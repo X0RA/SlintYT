@@ -8,18 +8,24 @@ use slint::ComponentHandle;
 
 use crate::{AppState, AppWindow};
 
-/// Next/Previous skip within the video, so headphone double and triple taps
-/// never leave it.
+/// By default Next/Previous skip within the video, so headphone double and
+/// triple taps never leave it. Settings → Playback can change that.
 const SKIP_SECONDS: f64 = 10.;
+
+use crate::playback_settings::MediaKeyNext;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Action {
     Toggle,
     Play,
     Pause,
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     SeekBy(f64),
     SeekTo(f64),
     Stop,
+    /// The Next and Previous media buttons, which follow the user's setting.
+    NextButton,
+    PreviousButton,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -27,6 +33,10 @@ enum Effect {
     Toggle,
     Seek(f64),
     Close,
+    NextVideo,
+    PreviousVideo,
+    /// Step this many chapters, falling back to a 10 second seek.
+    Chapter(i32),
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -35,6 +45,7 @@ struct Player {
     paused: bool,
     position: f64,
     duration: f64,
+    next: MediaKeyNext,
 }
 
 fn decide(action: Action, player: Player) -> Option<Effect> {
@@ -60,6 +71,17 @@ fn decide(action: Action, player: Player) -> Option<Effect> {
         Action::SeekTo(seconds) if seconds.is_finite() => Some(Effect::Seek(clamp(seconds))),
         Action::SeekBy(_) | Action::SeekTo(_) => None,
         Action::Stop => Some(Effect::Close),
+        Action::NextButton | Action::PreviousButton => {
+            let forward = action == Action::NextButton;
+            Some(match player.next {
+                MediaKeyNext::Skip10s => Effect::Seek(clamp(
+                    player.position + if forward { SKIP_SECONDS } else { -SKIP_SECONDS },
+                )),
+                MediaKeyNext::NextVideo if forward => Effect::NextVideo,
+                MediaKeyNext::NextVideo => Effect::PreviousVideo,
+                MediaKeyNext::NextChapter => Effect::Chapter(if forward { 1 } else { -1 }),
+            })
+        }
     }
 }
 
@@ -71,6 +93,10 @@ pub(crate) fn apply(app: &AppWindow, action: Action) {
         paused: state.get_player_paused() || state.get_player_ended(),
         position: f64::from(state.get_player_position()),
         duration: f64::from(state.get_player_duration()),
+        next: crate::playback_settings::MEDIA_KEY_NEXTS
+            .get(state.get_playback_media_key_next().max(0) as usize)
+            .copied()
+            .unwrap_or_default(),
     };
     // Stop remains available while a video is loading or has failed.
     if action != Action::Stop
@@ -82,6 +108,9 @@ pub(crate) fn apply(app: &AppWindow, action: Action) {
         Some(Effect::Toggle) => state.invoke_player_toggle(),
         Some(Effect::Seek(seconds)) => state.invoke_player_seek(seconds as f32),
         Some(Effect::Close) => state.invoke_player_close(),
+        Some(Effect::NextVideo) => state.invoke_player_next(),
+        Some(Effect::PreviousVideo) => state.invoke_player_prev(),
+        Some(Effect::Chapter(step)) => state.invoke_player_chapter_step(step),
         None => {}
     }
 }
@@ -230,7 +259,7 @@ mod platform {
         zvariant::{ObjectPath, OwnedValue, Value},
     };
 
-    use super::{Action, NowPlaying, SKIP_SECONDS, Status};
+    use super::{Action, NowPlaying, Status};
     use crate::AppWindow;
 
     const PATH: &str = "/org/mpris/MediaPlayer2";
@@ -520,11 +549,11 @@ mod platform {
     #[interface(name = "org.mpris.MediaPlayer2.Player")]
     impl Player {
         fn next(&self) {
-            self.send(Action::SeekBy(SKIP_SECONDS));
+            self.send(Action::NextButton);
         }
 
         fn previous(&self) {
-            self.send(Action::SeekBy(-SKIP_SECONDS));
+            self.send(Action::PreviousButton);
         }
 
         fn pause(&self) {
@@ -667,8 +696,8 @@ mod platform {
             MediaControlEvent::Toggle => Action::Toggle,
             MediaControlEvent::Play => Action::Play,
             MediaControlEvent::Pause => Action::Pause,
-            MediaControlEvent::Next => Action::SeekBy(SKIP_SECONDS),
-            MediaControlEvent::Previous => Action::SeekBy(-SKIP_SECONDS),
+            MediaControlEvent::Next => Action::NextButton,
+            MediaControlEvent::Previous => Action::PreviousButton,
             MediaControlEvent::Seek(direction) => Action::SeekBy(signed(direction, SKIP_SECONDS)),
             MediaControlEvent::SeekBy(direction, by) => {
                 Action::SeekBy(signed(direction, by.as_secs_f64()))
@@ -799,6 +828,7 @@ mod tests {
             paused: false,
             position,
             duration,
+            next: MediaKeyNext::Skip10s,
         }
     }
 
@@ -836,6 +866,38 @@ mod tests {
             Some(Effect::Seek(35.))
         );
         assert_eq!(decide(Action::SeekTo(f64::NAN), player), None);
+    }
+
+    #[test]
+    fn next_and_previous_buttons_follow_the_setting() {
+        let player = playing(5., 60.);
+        assert_eq!(decide(Action::NextButton, player), Some(Effect::Seek(15.)));
+        assert_eq!(
+            decide(Action::PreviousButton, player),
+            Some(Effect::Seek(0.))
+        );
+        let videos = Player {
+            next: MediaKeyNext::NextVideo,
+            ..player
+        };
+        assert_eq!(decide(Action::NextButton, videos), Some(Effect::NextVideo));
+        assert_eq!(
+            decide(Action::PreviousButton, videos),
+            Some(Effect::PreviousVideo)
+        );
+        let chapters = Player {
+            next: MediaKeyNext::NextChapter,
+            ..player
+        };
+        assert_eq!(
+            decide(Action::NextButton, chapters),
+            Some(Effect::Chapter(1))
+        );
+        assert_eq!(
+            decide(Action::PreviousButton, chapters),
+            Some(Effect::Chapter(-1))
+        );
+        assert_eq!(decide(Action::NextButton, Player::default()), None);
     }
 
     #[test]

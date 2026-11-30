@@ -1,19 +1,37 @@
+// Semantic colours. `light` switches every token between the dark palette and
+// a crisp light one; `accent` follows Settings → Interface → Accent color.
+// The video player's overlays stay dark in both modes.
 export global Theme {
-    out property <color> background: #0e0e10;
-    out property <color> rail: #0a0a0b;
-    out property <color> surface: #141417;
-    out property <color> raised: #1c1c21;
-    out property <color> hover: #202025;
-    out property <color> card: #16161a;
-    out property <color> border: #2a2a30;
-    out property <color> line: #1a1a1e;
-    out property <color> row: #1c1c21;
-    out property <color> text: #ededef;
-    out property <color> strong: #f4f4f5;
-    out property <color> muted: #a1a1aa;
-    out property <color> subtle: #8a8a93;
-    out property <color> accent: #ff5a3c;
-    out property <color> success: #4ade80;
+    in-out property <bool> light: false;
+    in-out property <color> accent: #ff5a3c;
+    out property <color> background: light ? #f6f6f7 : #0e0e10;
+    out property <color> rail: light ? #ececee : #0a0a0b;
+    out property <color> surface: light ? #ffffff : #141417;
+    out property <color> raised: light ? #f0f0f2 : #1c1c21;
+    out property <color> hover: light ? #e6e6ea : #202025;
+    out property <color> card: light ? #ffffff : #16161a;
+    out property <color> border: light ? #d9d9de : #2a2a30;
+    out property <color> line: light ? #e4e4e8 : #1a1a1e;
+    out property <color> row: light ? #f0f0f2 : #1c1c21;
+    out property <color> text: light ? #18181b : #ededef;
+    out property <color> strong: light ? #09090b : #f4f4f5;
+    out property <color> muted: light ? #52525b : #a1a1aa;
+    out property <color> subtle: light ? #6b6b75 : #8a8a93;
+    out property <color> success: light ? #15803d : #4ade80;
+    // A hovered border, one step stronger than `border`.
+    out property <color> border-strong: light ? #c4c4cc : #3a3a44;
+    // The off state of a switch track.
+    out property <color> track: light ? #d4d4d8 : #2e2e35;
+    out property <color> danger-bg: light ? #fde8e8 : #3a1717;
+    out property <color> danger-fg: light ? #b42318 : #ff8a7a;
+    // Higher-contrast accent text for inline notices on light surfaces.
+    out property <color> note-fg: light ? accent.darker(0.45) : accent;
     out property <length> gap: 20px;
     out property <length> radius: 24px;
+}
+
+// Accent presets in Settings order: Coral, Blue, Violet, Emerald, Rose.
+export global Accents {
+    out property <[color]> colors: [#ff5a3c, #3b82f6, #8b5cf6, #10b981, #f43f5e];
+    out property <[string]> names: ["Coral", "Blue", "Violet", "Emerald", "Rose"];
 }

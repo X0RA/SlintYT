@@ -1,4 +1,5 @@
 mod commands;
+mod controls;
 mod gl;
 #[cfg(target_os = "linux")]
 mod linux_inhibitor;
@@ -8,10 +9,11 @@ pub(crate) mod progress;
 mod quality;
 mod queue;
 mod render;
-mod resolve;
+pub(crate) mod resolve;
 mod sleep_inhibitor;
 #[cfg(test)]
 mod smoke;
+mod sponsorblock;
 pub(crate) mod storyboard;
 mod subtitles;
 #[cfg(target_os = "linux")]
@@ -27,7 +29,36 @@ use std::sync::{
 };
 use tokio::{runtime::Handle, task::JoinHandle};
 
+/// Settings → Watch status → Sync progress to YouTube. When off, videos still
+/// read their saved position but never report playback.
+static SYNC_PROGRESS: AtomicBool = AtomicBool::new(true);
+
+pub fn set_sync_progress(enabled: bool) {
+    SYNC_PROGRESS.store(enabled, Ordering::Relaxed);
+}
+
+/// Applies Settings → Video engine before mpv initializes. `vo`, `ytdl`,
+/// `terminal` and `load-scripts` are fixed and never taken from the user.
+fn engine_options(
+    init: &libmpv2::MpvInitializer,
+    engine: &crate::config::EngineSettings,
+) -> libmpv2::Result<()> {
+    init.set_option("hwdec", engine.hwdec.mpv())?;
+    let bytes = format!("{}MiB", engine.buffer_mb);
+    init.set_option("demuxer-max-bytes", bytes.as_str())?;
+    let back = format!("{}MiB", (engine.buffer_mb / 3).max(16));
+    init.set_option("demuxer-max-back-bytes", back.as_str())?;
+    init.set_option("config", if engine.load_mpv_conf { "yes" } else { "no" })?;
+    for (key, value) in engine.extra_options() {
+        // An option mpv does not know is skipped rather than failing startup.
+        let _ = init.set_option(key.as_str(), value.as_str());
+    }
+    Ok(())
+}
+
 pub struct Playback {
+    sponsor_settings: Mutex<crate::config::SponsorBlockSettings>,
+    sponsor: Mutex<sponsorblock::Session>,
     preferences: Arc<RwLock<crate::playback_settings::Preferences>>,
     automatic_selection: Mutex<crate::playback_settings::StreamSelection>,
     engine: Option<Arc<Mpv>>,
@@ -58,6 +89,8 @@ pub struct Playback {
     preview: Mutex<storyboard::Preview>,
     preview_levels: Mutex<Vec<Arc<storyboard::Storyboard>>>,
     preview_http: Option<reqwest::Client>,
+    /// A start position for the next `play` of this ID, from a pasted link.
+    pending_start: Mutex<Option<(String, f32)>>,
 }
 
 #[derive(Default)]
@@ -112,6 +145,7 @@ fn show_subtitles(
 }
 
 fn show_qualities(app: &AppWindow, owner: &Arc<Playback>, catalogue: quality::Catalogue) {
+    controls::show_chapters(app, &catalogue.chapters);
     *owner.preview_levels.lock().unwrap() = catalogue.storyboards.clone();
     owner.pick_preview(app);
     let selected = owner.selected.lock().unwrap().clone();
@@ -218,6 +252,7 @@ impl Playback {
             })
             .await;
         }
+        self.sponsor.lock().unwrap().reset_epoch();
         self.cancel_prefetch();
         if let Some(task) = self.subtitle_task.lock().unwrap().take() {
             task.abort();
@@ -261,6 +296,7 @@ impl Playback {
     }
 
     fn cancel(&self) {
+        self.sponsor.lock().unwrap().reset_epoch();
         self.cancel_prefetch();
         if let Some(task) = self.subtitle_task.lock().unwrap().take() {
             task.abort();
@@ -284,8 +320,10 @@ impl Playback {
     /// Loads the level the settings ask for, or nothing when previews are off.
     fn pick_preview(self: &Arc<Self>, app: &AppWindow) {
         let preferences = self.preferences.read().unwrap().clone();
-        let board = if preferences.previews {
-            let rank = if app.global::<AppState>().get_player_twitch() {
+        let state = app.global::<AppState>();
+        let is_live = resolve::twitch_live_login(&state.get_player_video_id()).is_some();
+        let board = if preferences.previews && !is_live {
+            let rank = if state.get_player_twitch() {
                 preferences.twitch_preview_rank()
             } else {
                 preferences.preview_rank()
@@ -294,7 +332,7 @@ impl Playback {
         } else {
             None
         };
-        let position = app.global::<AppState>().get_player_position();
+        let position = state.get_player_position();
         let update = self.preview.lock().unwrap().set_storyboard(board, position);
         self.apply_preview(app, update);
     }
@@ -530,14 +568,31 @@ impl Playback {
         }));
     }
 
+    fn sync_queue(&self, app: &AppWindow) {
+        use slint::{ModelRc, VecModel};
+        let queue = self.queue.lock().unwrap();
+        let rows = queue
+            .entries
+            .iter()
+            .map(queue::Entry::to_video_data)
+            .collect::<Vec<_>>();
+        let index = queue.current.map_or(-1, |i| i as i32);
+        drop(queue);
+        let state = app.global::<AppState>();
+        state.set_queue_items(ModelRc::new(VecModel::from(rows)));
+        state.set_queue_index(index);
+    }
+
     fn play(self: &Arc<Self>, app: &AppWindow, id: String, title: String, entry: Option<usize>) {
         use slint::{Model, ModelRc, VecModel};
         let state = app.global::<AppState>();
+        state.set_player_minimized(false);
         {
             let mut queue = self.queue.lock().unwrap();
             queue.current = entry;
             queue.waiting_for_page = false;
         }
+        self.sync_queue(app);
         if entry.is_some_and(|index| {
             index + 2 >= state.get_videos().row_count() || state.get_playlist_shuffle()
         }) && state.get_has_more()
@@ -576,17 +631,61 @@ impl Playback {
         state.set_breadcrumbs(ModelRc::new(VecModel::from(trail)));
         state.set_player_video_id(id.clone().into());
         state.set_scroll_reset(state.get_scroll_reset() + 1);
+        // A pasted link's timestamp replaces the saved resume position.
+        let pending = self
+            .pending_start
+            .lock()
+            .unwrap()
+            .take()
+            .filter(|(pending, _)| *pending == id)
+            .map(|(_, position)| position);
         self.load(
             app,
             id.clone(),
             title,
             Start {
                 new_video: true,
-                restore: true,
+                restore: pending.is_none(),
+                position: pending.unwrap_or(0.),
                 ..Default::default()
             },
         );
         state.invoke_load_video_details(id.into());
+    }
+
+    /// Plays a video from a pasted link, starting at `position` seconds when
+    /// it is above zero. Twitch IDs use the `twitch:` prefix.
+    pub fn play_at(self: &Arc<Self>, app: &AppWindow, id: String, title: String, position: f32) {
+        self.set_pending_start(&id, position);
+        self.play(app, id, title, None);
+    }
+
+    /// Makes the next `play` of `id` start at `position`, for callers that
+    /// start playback through a UI callback such as `twitch-play`.
+    pub fn set_pending_start(&self, id: &str, position: f32) {
+        *self.pending_start.lock().unwrap() =
+            (position.is_finite() && position > 0.).then(|| (id.to_owned(), position));
+    }
+
+    /// Applies the live parts of Settings → Video engine to the running
+    /// player. `load_mpv_conf` and extra options need a restart.
+    pub fn apply_engine(&self, engine: &crate::config::EngineSettings) {
+        let Some(commands) = &self.commands else {
+            return;
+        };
+        let _ = commands.send(Command::SetProperty(
+            "hwdec".into(),
+            engine.hwdec.mpv().into(),
+        ));
+        let _ = commands.send(Command::SetProperty(
+            "demuxer-max-bytes".into(),
+            format!("{}MiB", engine.buffer_mb),
+        ));
+        let _ = commands.send(Command::SetProperty(
+            "demuxer-max-back-bytes".into(),
+            format!("{}MiB", (engine.buffer_mb / 3).max(16)),
+        ));
+        let _ = commands.send(Command::SetLogLevel(engine.log_level.mpv()));
     }
 
     fn load(self: &Arc<Self>, app: &AppWindow, id: String, title: String, start: Start) {
@@ -598,12 +697,23 @@ impl Playback {
         let preferences = self.preferences.read().unwrap().clone();
         // Twitch has no account session here, so its progress is kept locally
         // and there's no YouTube history or metadata.
-        let twitch = resolve::twitch_id(&id).is_some();
+        let twitch_vod = resolve::twitch_id(&id).is_some();
+        let twitch_live = resolve::twitch_live_login(&id).is_some();
+        let twitch = resolve::is_twitch(&id);
         let restore = start.restore && preferences.resume && !twitch;
-        let local_resume = (twitch && start.restore && preferences.resume)
+        let local_resume = (twitch_vod && start.restore && preferences.resume)
             .then(|| crate::twitch_library::shared().resume(&id))
             .flatten();
         state.set_player_twitch(twitch);
+        state.set_player_chapters(Default::default());
+        state.set_player_segments(Default::default());
+        state.set_player_skip_label("".into());
+        state.set_player_undo_label("".into());
+        state.set_player_stats_text("".into());
+        state.set_player_osd("".into());
+        if start.new_video {
+            state.invoke_player_set_loop(false);
+        }
         let speed = if start.new_video {
             preferences.speed
         } else {
@@ -650,7 +760,7 @@ impl Playback {
             self.preview.lock().unwrap().leave();
             Self::reset_preview(app);
         }
-        if start.position == 0. {
+        if start.position == 0. || twitch_live {
             state.set_player_duration(0.);
         }
         media_keys::refresh(app);
@@ -691,6 +801,7 @@ impl Playback {
             fail(app, "This video has an invalid ID.");
             return;
         }
+        sponsorblock::refresh(self, app);
         let epoch = self.epoch.load(Ordering::Relaxed);
         let weak = app.as_weak();
         let ready = self.ready.clone();
@@ -891,7 +1002,7 @@ impl Playback {
                 });
             };
             let tracking = async {
-                if !playable || twitch {
+                if !playable || twitch || !SYNC_PROGRESS.load(Ordering::Relaxed) {
                     return;
                 }
                 let mut outcome = if pending_metadata {
@@ -1038,15 +1149,22 @@ fn fail(app: &AppWindow, message: &str) {
 }
 
 pub fn install(app: &AppWindow, runtime: Handle) -> Arc<Playback> {
+    let settings = crate::config::Store::new()
+        .and_then(|s| s.load_settings())
+        .unwrap_or_default();
+    set_sync_progress(settings.watch.sync_progress);
+    commands::set_log_level(settings.engine.log_level.mpv());
+    let engine_settings = settings.engine.clone();
     let engine = Mpv::with_initializer(|init| {
+        engine_options(&init, &engine_settings)?;
         init.set_option("vo", "libmpv")?;
         init.set_option("terminal", "no")?;
-        init.set_option("config", "no")?;
         init.set_option("load-scripts", "no")?;
         init.set_option("ytdl", "no")?;
         init.set_option("keep-open", "yes")?;
         init.set_option("sub-auto", "no")?;
         init.set_option("network-timeout", 20.)?;
+        init.set_option("volume-max", "150")?;
         init.set_option("volume", 70.)?;
         Ok(())
     })
@@ -1066,8 +1184,16 @@ pub fn install(app: &AppWindow, runtime: Handle) -> Arc<Playback> {
         )
     });
     let player = Arc::new(Playback {
+        sponsor: Mutex::default(),
+        sponsor_settings: Mutex::new(
+            crate::config::Store::new()
+                .and_then(|s| s.load_settings())
+                .map(|s| s.sponsorblock)
+                .unwrap_or_default(),
+        ),
         preview: Mutex::default(),
         preview_levels: Mutex::default(),
+        pending_start: Mutex::new(None),
         // Like feed thumbnails, sheets are public images fetched without cookies.
         preview_http: reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -1103,6 +1229,8 @@ pub fn install(app: &AppWindow, runtime: Handle) -> Arc<Playback> {
         queue: Mutex::default(),
         frame_step: Arc::new(AtomicBool::new(false)),
     });
+    controls::wire(&player, app);
+    sponsorblock::wire(&player, app);
     if let Some(engine) = &player.engine {
         register_renderer(
             app,
@@ -1154,6 +1282,7 @@ pub fn install(app: &AppWindow, runtime: Handle) -> Arc<Playback> {
         }
         let waiting = std::mem::take(&mut queue.waiting_for_page);
         drop(queue);
+        owner.sync_queue(&app);
         if waiting {
             if success {
                 ui.invoke_player_next();
@@ -1207,10 +1336,8 @@ pub fn install(app: &AppWindow, runtime: Handle) -> Arc<Playback> {
         use slint::Model;
         if let Some(app) = weak.upgrade() {
             let ui = app.global::<AppState>();
-            if ui.get_player_twitch() {
-                return;
-            }
-            if ui.get_player_playlist_index() >= 0 {
+            let has_queue_cursor = owner.queue.lock().unwrap().current.is_some();
+            if has_queue_cursor {
                 let next = {
                     let queue = owner.queue.lock().unwrap();
                     let random = std::time::SystemTime::now()
@@ -1222,8 +1349,15 @@ pub fn install(app: &AppWindow, runtime: Handle) -> Arc<Playback> {
                         .map(|index| (index, queue.entries[index].clone()))
                 };
                 if let Some((index, row)) = next {
+                    let playlist_entry = (ui.get_player_playlist_index() >= 0).then_some(index);
                     owner.play(&app, row.id, row.title, Some(index));
-                } else if ui.get_view_kind() == 4 && ui.get_has_more() {
+                    if playlist_entry.is_none() {
+                        ui.set_player_playlist_index(-1);
+                    }
+                } else if ui.get_view_kind() == 4
+                    && ui.get_player_playlist_index() >= 0
+                    && ui.get_has_more()
+                {
                     owner.queue.lock().unwrap().waiting_for_page = true;
                     if !ui.get_busy() && !ui.get_refreshing() {
                         ui.invoke_reload(true);
@@ -1231,11 +1365,151 @@ pub fn install(app: &AppWindow, runtime: Handle) -> Arc<Playback> {
                 } else {
                     ui.set_toast("No next video available".into());
                 }
+            } else if ui.get_player_twitch() {
+                // Twitch videos without a queue do not fall back to YouTube recommendations.
             } else if let Some(row) = ui.get_recommendations().row_data(0) {
                 ui.invoke_play_video(row.id, row.title);
             } else {
                 ui.set_toast("No next video available".into());
             }
+        }
+    });
+    let (weak, owner) = (app.as_weak(), player.clone());
+    state.on_player_prev(move || {
+        if let Some(app) = weak.upgrade() {
+            let ui = app.global::<AppState>();
+            let prev = {
+                let queue = owner.queue.lock().unwrap();
+                queue
+                    .prev()
+                    .map(|index| (index, queue.entries[index].clone()))
+            };
+            if let Some((index, row)) = prev {
+                let was_playlist = ui.get_player_playlist_index() >= 0;
+                owner.play(&app, row.id, row.title, Some(index));
+                if !was_playlist {
+                    ui.set_player_playlist_index(-1);
+                }
+            } else if ui.get_player_position() > 5. || ui.get_player_twitch() {
+                ui.invoke_player_seek(0.);
+            } else if slint::Model::row_count(&ui.get_breadcrumbs()) >= 2 {
+                ui.invoke_player_breadcrumb(-1);
+            } else {
+                ui.invoke_player_seek(0.);
+            }
+        }
+    });
+    let (weak, owner) = (app.as_weak(), player.clone());
+    state.on_queue_add(move |video, play_next| {
+        let Some(app) = weak.upgrade() else { return };
+        let ui = app.global::<AppState>();
+        let entry = queue::Entry::from(video);
+        let title = entry.title.clone();
+        let start_now = {
+            let mut queue = owner.queue.lock().unwrap();
+            // If playing a single video without a queue cursor, seed the queue with it first.
+            if ui.get_player_open() && queue.current.is_none() {
+                let (cur_id, cur_title) = owner.current.lock().unwrap().clone();
+                if !cur_id.is_empty() {
+                    queue.entries.clear();
+                    queue.entries.push(queue::Entry {
+                        id: cur_id,
+                        title: cur_title,
+                        channel: ui.get_player_channel().to_string(),
+                        ..Default::default()
+                    });
+                    queue.current = Some(0);
+                }
+            }
+            if play_next {
+                queue
+                    .play_next(entry)
+                    .map(|idx| (idx, queue.entries[idx].clone()))
+            } else {
+                queue.enqueue(entry);
+                None
+            }
+        };
+        owner.sync_queue(&app);
+        if let Some((idx, row)) = start_now {
+            owner.play(&app, row.id, row.title, Some(idx));
+            ui.set_player_playlist_index(-1);
+        } else {
+            ui.set_toast(
+                if play_next {
+                    format!("Playing next: {title}")
+                } else {
+                    format!("Added to queue: {title}")
+                }
+                .into(),
+            );
+        }
+    });
+    let (weak, owner) = (app.as_weak(), player.clone());
+    state.on_queue_play(move |index| {
+        let Some(app) = weak.upgrade() else { return };
+        let Ok(index) = usize::try_from(index) else {
+            return;
+        };
+        let row = owner.queue.lock().unwrap().entries.get(index).cloned();
+        if let Some(row) = row {
+            let ui = app.global::<AppState>();
+            let was_playlist = ui.get_player_playlist_index() >= 0;
+            owner.play(&app, row.id, row.title, Some(index));
+            if !was_playlist {
+                ui.set_player_playlist_index(-1);
+            }
+        }
+    });
+    let (weak, owner) = (app.as_weak(), player.clone());
+    state.on_queue_remove(move |index| {
+        let Some(app) = weak.upgrade() else { return };
+        let Ok(index) = usize::try_from(index) else {
+            return;
+        };
+        owner.queue.lock().unwrap().remove(index);
+        owner.sync_queue(&app);
+    });
+    let (weak, owner) = (app.as_weak(), player.clone());
+    state.on_queue_reorder(move |from, to| {
+        let Some(app) = weak.upgrade() else { return };
+        let (Ok(from), Ok(to)) = (usize::try_from(from), usize::try_from(to)) else {
+            return;
+        };
+        if owner.queue.lock().unwrap().move_item(from, to) {
+            owner.sync_queue(&app);
+        }
+    });
+    let (weak, owner) = (app.as_weak(), player.clone());
+    state.on_queue_clear(move || {
+        let Some(app) = weak.upgrade() else { return };
+        owner.queue.lock().unwrap().clear_upcoming();
+        owner.sync_queue(&app);
+    });
+    let weak = app.as_weak();
+    state.on_player_minimize(move || {
+        let Some(app) = weak.upgrade() else { return };
+        let ui = app.global::<AppState>();
+        if !ui.get_player_open() {
+            return;
+        }
+        if ui.get_player_fullscreen() {
+            app.window().set_fullscreen(false);
+            ui.set_player_fullscreen(false);
+        }
+        if ui.get_player_pip() {
+            ui.invoke_player_toggle_pip();
+        }
+        ui.set_player_sidebar_open(false);
+        ui.set_queue_panel_open(false);
+        ui.set_player_minimized(true);
+    });
+    let weak = app.as_weak();
+    state.on_player_expand(move || {
+        let Some(app) = weak.upgrade() else { return };
+        let ui = app.global::<AppState>();
+        if ui.get_player_open() {
+            ui.set_player_minimized(false);
         }
     });
     let (weak, owner) = (app.as_weak(), player.clone());
@@ -1263,6 +1537,7 @@ pub fn install(app: &AppWindow, runtime: Handle) -> Arc<Playback> {
                     queue.current = usize::try_from(row.playlist_index).ok();
                     queue.waiting_for_page = false;
                 }
+                owner.sync_queue(&app);
                 ui.set_scroll_reset(ui.get_scroll_reset() + 1);
                 owner.load(
                     &app,
@@ -1436,9 +1711,13 @@ pub fn install(app: &AppWindow, runtime: Handle) -> Arc<Playback> {
             if state.get_player_pip() {
                 state.invoke_player_toggle_pip();
             }
+            state.invoke_player_set_stats(false);
             state.set_player_open(false);
+            state.set_player_minimized(false);
+            state.set_queue_panel_open(false);
             state.set_player_playlist_index(-1);
             *owner.queue.lock().unwrap() = queue::Queue::default();
+            owner.sync_queue(&app);
             state.set_player_fullscreen(false);
             app.window().set_fullscreen(false);
             media_keys::refresh(&app);
@@ -1509,19 +1788,24 @@ pub fn install(app: &AppWindow, runtime: Handle) -> Arc<Playback> {
         if volume.is_finite()
             && let Some(commands) = &owner.commands
         {
-            if let Some(app) = weak.upgrade() {
-                let ui = app.global::<AppState>();
-                ui.set_player_volume(volume.clamp(0., 100.));
-                if volume > 0. && ui.get_player_muted() {
-                    ui.set_player_muted(false);
-                    let _ =
-                        commands.send(Command::Mute(owner.epoch.load(Ordering::Acquire), false));
-                }
+            let Some(app) = weak.upgrade() else {
+                return;
+            };
+            let ui = app.global::<AppState>();
+            let volume = volume.clamp(
+                0.,
+                if ui.get_player_volume_boost() {
+                    150.
+                } else {
+                    100.
+                },
+            );
+            ui.set_player_volume(volume);
+            if volume > 0. && ui.get_player_muted() {
+                ui.set_player_muted(false);
+                let _ = commands.send(Command::Mute(owner.epoch.load(Ordering::Acquire), false));
             }
-            let _ = commands.send(Command::Volume(
-                owner.epoch.load(Ordering::Acquire),
-                volume.clamp(0., 100.),
-            ));
+            let _ = commands.send(Command::Volume(owner.epoch.load(Ordering::Acquire), volume));
         }
     });
     let weak = app.as_weak();

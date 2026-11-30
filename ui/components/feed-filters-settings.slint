@@ -1,0 +1,109 @@
+import { Theme } from "../theme.slint";
+import { AppState, BlockedChannelData } from "../state.slint";
+import { PillInput } from "pill-input.slint";
+import { ActionButton } from "action-button.slint";
+import { Icon } from "icon.slint";
+
+// Settings section for managing blocked keywords and hidden channels (Home & Search).
+export component FeedFiltersSettings inherits Rectangle {
+    in property <[string]> keywords: AppState.blocked-keywords;
+    in property <[BlockedChannelData]> channels: AppState.blocked-channels;
+    callback add-keyword(string);
+    callback remove-keyword(string);
+    callback unblock-channel(string);
+    add-keyword(kw) => { AppState.add-blocked-keyword(kw); }
+    remove-keyword(kw) => { AppState.remove-blocked-keyword(kw); }
+    unblock-channel(id) => { AppState.unblock-channel(id); }
+
+    private property <string> draft;
+
+    function submit-keyword() {
+        if root.draft != "" {
+            root.add-keyword(root.draft);
+            root.draft = "";
+        }
+    }
+
+    background: Theme.surface;
+    border-width: 1px;
+    border-color: #1e1e23;
+    border-radius: 14px;
+    min-height: layout.preferred-height;
+
+    layout := VerticalLayout {
+        padding: 18px;
+        spacing: 16px;
+
+        // Blocked keywords
+        VerticalLayout {
+            spacing: 8px;
+            Text { text: "Blocked keywords"; color: Theme.text; font-size: 14px; font-weight: 500; }
+            Text { text: "Hide videos whose title or channel contains any of these words on Home, Search, and recommendations."; color: Theme.subtle; font-size: 13px; wrap: word-wrap; }
+            HorizontalLayout {
+                spacing: 8px; cross-axis-alignment: center;
+                PillInput {
+                    horizontal-stretch: 1; height: 38px;
+                    placeholder: "Add a keyword to hide…";
+                    text <=> root.draft;
+                    accepted => { root.submit-keyword(); }
+                }
+                ActionButton {
+                    height: 38px; text: "Add"; outlined: true;
+                    enabled: root.draft != "";
+                    clicked => { root.submit-keyword(); }
+                }
+            }
+            if root.keywords.length > 0 : FlexboxLayout {
+                spacing: 8px; alignment: start;
+                for kw in root.keywords : Rectangle {
+                    width: chip-layout.preferred-width; height: 32px;
+                    border-radius: 16px; background: Theme.raised;
+                    border-width: 1px; border-color: Theme.border;
+                    chip-layout := HorizontalLayout {
+                        padding-left: 12px; padding-right: 6px; spacing: 6px; cross-axis-alignment: center;
+                        Text { text: kw; color: Theme.text; font-size: 12.5px; vertical-alignment: center; }
+                        Rectangle {
+                            width: 22px; height: 22px; border-radius: 11px;
+                            background: rm-kw.has-hover ? #ffffff1a : transparent;
+                            accessible-role: button; accessible-label: "Remove keyword " + kw;
+                            accessible-action-default => { root.remove-keyword(kw); }
+                            Icon { name: "close"; width: 11px; height: 11px; tint: rm-kw.has-hover ? Theme.strong : Theme.muted; }
+                            rm-kw := TouchArea { mouse-cursor: pointer; clicked => { root.remove-keyword(kw); } }
+                        }
+                    }
+                }
+            }
+            if root.keywords.length == 0 : Text {
+                text: "No blocked keywords yet.";
+                color: Theme.subtle; font-size: 12.5px;
+            }
+        }
+
+        Rectangle { height: 1px; background: #1f1f24; }
+
+        // Hidden channels
+        VerticalLayout {
+            spacing: 8px;
+            Text { text: "Hidden channels"; color: Theme.text; font-size: 14px; font-weight: 500; }
+            Text { text: "Channels hidden from Home, Search, and recommendations. History, Playlists, and direct channel pages are unaffected."; color: Theme.subtle; font-size: 13px; wrap: word-wrap; }
+            if root.channels.length == 0 : Text {
+                text: "No hidden channels. Right-click any video card and choose “Hide this channel”.";
+                color: Theme.subtle; font-size: 12.5px; wrap: word-wrap;
+            }
+            if root.channels.length > 0 : VerticalLayout {
+                spacing: 4px;
+                for ch in root.channels : Rectangle {
+                    height: 44px; border-radius: 10px; background: Theme.raised;
+                    HorizontalLayout {
+                        padding-left: 14px; padding-right: 8px; spacing: 10px; cross-axis-alignment: center;
+                        Text { text: ch.name; color: Theme.text; font-size: 13.5px; font-weight: 500; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+                        ActionButton {
+                            height: 30px; text: "Unblock"; quiet: true;
+                            clicked => { root.unblock-channel(ch.id); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

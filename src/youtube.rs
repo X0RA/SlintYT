@@ -56,12 +56,68 @@ pub struct Page {
     pub channel_info: Option<ChannelInfo>,
 }
 
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub struct SearchFilterSpec {
+    pub sort: u8,
+    pub date: u8,
+    pub duration: u8,
+    pub kind: u8,
+}
+
+impl SearchFilterSpec {
+    pub fn is_default(self) -> bool {
+        self == Self::default()
+    }
+
+    pub fn to_rustypipe(self) -> rustypipe::param::search_filter::SearchFilter {
+        use rustypipe::param::search_filter::{ItemType, Length, Order, SearchFilter, UploadDate};
+        let sort = match self.sort {
+            1 => Some(Order::Date),
+            2 => Some(Order::Views),
+            3 => Some(Order::Rating),
+            _ => None,
+        };
+        let date = match self.date {
+            1 => Some(UploadDate::Hour),
+            2 => Some(UploadDate::Day),
+            3 => Some(UploadDate::Week),
+            4 => Some(UploadDate::Month),
+            5 => Some(UploadDate::Year),
+            _ => None,
+        };
+        let length = match self.duration {
+            1 => Some(Length::Short),
+            2 => Some(Length::Medium),
+            3 => Some(Length::Long),
+            _ => None,
+        };
+        let item_type = match self.kind {
+            1 => Some(ItemType::Video),
+            2 => Some(ItemType::Channel),
+            3 => Some(ItemType::Playlist),
+            _ => None,
+        };
+        SearchFilter::new()
+            .sort_opt(sort)
+            .date_opt(date)
+            .length_opt(length)
+            .item_type_opt(item_type)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum View {
     Home,
     Bookmarks,
     History,
-    Search(String),
+    HistorySearch(String),
+    Search {
+        query: String,
+        #[serde(default)]
+        filter: SearchFilterSpec,
+    },
     Playlists,
     Playlist(String),
     Subscriptions,
@@ -79,8 +135,8 @@ impl View {
         match self {
             Self::Bookmarks => 9,
             Self::Home => 0,
-            Self::History => 1,
-            Self::Search(_) => 2,
+            Self::History | Self::HistorySearch(_) => 1,
+            Self::Search { .. } => 2,
             Self::Playlists => 3,
             Self::Playlist(_) => 4,
             Self::Subscriptions => 5,
@@ -94,7 +150,8 @@ impl View {
             Self::Bookmarks => "Bookmarks".into(),
             Self::Home => "Recommended for you".into(),
             Self::History => "Watch history".into(),
-            Self::Search(query) => format!("Results for “{query}”"),
+            Self::HistorySearch(query) => format!("History matching “{query}”"),
+            Self::Search { query, .. } => format!("Results for “{query}”"),
             Self::Playlists => "Your playlists".into(),
             Self::Playlist(_) => "Playlist".into(),
             Self::Subscriptions => "Subscriptions".into(),
@@ -108,7 +165,8 @@ impl View {
             Self::Bookmarks => "Your bookmarked videos".into(),
             Self::Home => "A home feed from your YouTube account".into(),
             Self::History => "Videos you’ve watched on YouTube".into(),
-            Self::Search(_) => "Videos and playlists from YouTube".into(),
+            Self::HistorySearch(_) => "Watch history search results".into(),
+            Self::Search { .. } => "Videos and playlists from YouTube".into(),
             Self::Playlists => "Open a saved playlist or paste a playlist link".into(),
             Self::Playlist(id) => format!("Playlist · {id}"),
             Self::Subscriptions => "Latest uploads".into(),
@@ -322,6 +380,23 @@ impl Session {
         )
     }
 
+    /// Deletes this account's local watch history cache, for Settings →
+    /// Storage. The in-memory index is kept until the next sync.
+    pub fn clear_local_history(&self) -> Result<()> {
+        match self.account.clone() {
+            Some(account) => HistoryStore::new(account)?.clear(),
+            None => Ok(()),
+        }
+    }
+
+    /// Resolves a channel handle or custom URL to its `UC…` ID.
+    pub async fn resolve_channel(&self, url: &str) -> Result<String> {
+        match self.client.query().resolve_url(url, false).await? {
+            rustypipe::model::UrlTarget::Channel { id } => Ok(id),
+            _ => bail!("This link is not a YouTube channel."),
+        }
+    }
+
     pub fn refresh_watch_history(&self) {
         self.watch_refresh.notify_one();
     }
@@ -415,6 +490,63 @@ impl Session {
         }
         if *view == View::History {
             history_page(&self.client, continuation, visitor).await
+        } else if let View::HistorySearch(query) = view {
+            let q = self.client.query().authenticated();
+            let result = if let Some(token) = continuation {
+                q.history_continuation(token, visitor).await
+            } else {
+                q.history_search(query).await
+            }
+            .map_err(|e| {
+                recovery::request_error(
+                    e,
+                    "YouTube history search could not be loaded. Check your connection and retry.",
+                )
+            })?;
+            Ok(pages::history_items(result))
+        } else if let View::Search { query, filter } = view
+            && !filter.is_default()
+        {
+            let q = self.client.query().authenticated();
+            if let Some(token) = continuation {
+                let result: Paginator<rustypipe::model::YouTubeItem> = q
+                    .continuation(token, ContinuationEndpoint::Search, visitor)
+                    .await
+                    .map_err(|e| {
+                        recovery::request_error(
+                            e,
+                            "YouTube could not load more search results. Check your connection and retry.",
+                        )
+                    })?;
+                Ok(Page {
+                    videos: result.items.into_iter().map(pages::youtube_item).collect(),
+                    continuation: result.ctoken,
+                    visitor_data: result.visitor_data,
+                    ..Default::default()
+                })
+            } else {
+                let rp_filter = filter.to_rustypipe();
+                let result = q
+                    .search_filter::<rustypipe::model::YouTubeItem, _>(query, &rp_filter)
+                    .await
+                    .map_err(|e| {
+                        recovery::request_error(
+                            e,
+                            "YouTube could not load filtered search results. Check your connection and retry.",
+                        )
+                    })?;
+                Ok(Page {
+                    videos: result
+                        .items
+                        .items
+                        .into_iter()
+                        .map(pages::youtube_item)
+                        .collect(),
+                    continuation: result.items.ctoken,
+                    visitor_data: result.visitor_data.or(result.items.visitor_data),
+                    ..Default::default()
+                })
+            }
         } else if *view == View::Playlists {
             let query = self.client.query().authenticated();
             let result: Paginator<PlaylistItem> = if let Some(token) = continuation {
@@ -470,12 +602,12 @@ impl Session {
             } else {
                 match view {
                     View::Home => json!({"browseId": "FEwhat_to_watch"}),
-                    View::Search(query) => json!({"query": query, "params": "8AEB"}),
+                    View::Search { query, .. } => json!({"query": query, "params": "8AEB"}),
                     View::Playlist(id) => json!({"browseId": format!("VL{id}")}),
                     _ => unreachable!(),
                 }
             };
-            let endpoint = if matches!(view, View::Search(_)) {
+            let endpoint = if matches!(view, View::Search { .. }) {
                 "search"
             } else {
                 "browse"
@@ -1521,6 +1653,9 @@ fn image_url(url: &str) -> Result<reqwest::Url> {
                 || h.ends_with(".ggpht.com")
                 || h == "static-cdn.jtvnw.net"
                 || h.ends_with(".jtvnw.net")
+                || h == "cdn.7tv.app"
+                || h == "cdn.betterttv.net"
+                || h == "cdn.frankerfacez.com"
                 || (h.starts_with("vod-") && h.ends_with(".twitch.tv"))
                 || (is_twitch_cloudfront_host(h)
                     && (path.contains("/thumb/") || path.contains("/cf_vods/"))
@@ -1953,7 +2088,10 @@ mod tests {
         }
         let search = session
             .page(
-                &View::Search("northernlion slay the spire 2".into()),
+                &View::Search {
+                    query: "northernlion slay the spire 2".into(),
+                    filter: SearchFilterSpec::default(),
+                },
                 None,
                 None,
             )
@@ -2483,11 +2621,17 @@ mod tests {
             "https://static-cdn.jtvnw.net/cf_vods/d2nvs31859zcd8/abc/thumb/thumb0-320x180.jpg",
             "https://vod-secure.twitch.tv/_404/404_processing_320x180.png",
             "https://d2nvs31859zcd8.cloudfront.net/abc/thumb/thumb0-320x180.jpg",
+            "https://cdn.7tv.app/emote/01F6ME9Z1G0005525995284592/2x.webp",
+            "https://cdn.betterttv.net/emote/5f1b0186cf6d2144653d2970/2x.webp",
+            "https://cdn.frankerfacez.com/emote/25927/2",
         ] {
             assert!(image_url(ok).is_ok(), "{ok}");
         }
         for bad in [
             "http://i.ytimg.com/vi/abcdefghijk/hqdefault.jpg",
+            "http://cdn.7tv.app/emote/abc/2x.webp",
+            "https://cdn.7tv.app.evil.com/emote/abc/2x.webp",
+            "https://sub.cdn.betterttv.net/emote/abc/2x.webp",
             "https://d2nvs31859zcd8.cloudfront.net/private/secret.txt",
             "https://untrusted.cloudfront.net/abc/thumb/thumb0-320x180.jpg",
             "https://example.com/thumb/thumb0-320x180.jpg",
@@ -2510,5 +2654,28 @@ mod tests {
         assert!(!diagnostic.contains("private"));
         assert!(!diagnostic.contains("https://"));
         assert!(diagnostic.contains("string"));
+    }
+
+    #[test]
+    fn search_filter_spec_maps_to_rustypipe_and_detects_defaults() {
+        let def = SearchFilterSpec::default();
+        assert!(def.is_default());
+
+        let active = SearchFilterSpec {
+            sort: 2,     // Views
+            date: 3,     // Week
+            duration: 1, // Short
+            kind: 1,     // Video
+        };
+        assert!(!active.is_default());
+        let expected = rustypipe::param::search_filter::SearchFilter::new()
+            .sort(rustypipe::param::search_filter::Order::Views)
+            .date(rustypipe::param::search_filter::UploadDate::Week)
+            .length(rustypipe::param::search_filter::Length::Short)
+            .item_type(rustypipe::param::search_filter::ItemType::Video);
+        assert_eq!(
+            format!("{:?}", active.to_rustypipe()),
+            format!("{expected:?}")
+        );
     }
 }

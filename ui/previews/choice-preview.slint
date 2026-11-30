@@ -1,8 +1,10 @@
+import { Theme } from "../theme.slint";
+import { Button as ThemeToggleButton } from "std-widgets.slint";
 import { Choice } from "../components/choice.slint";
 export { AppState, BrowserProfile, VideoData, FeedSection, CommentData, Breadcrumb, LinkData } from "../state.slint";
 export component AppWindow inherits Window {
     title: "Choice preview";
-    width: 520px; height: 360px; background: #0e0e10;
+    width: 520px; height: 360px; background: Theme.background;
     private property <string> last;
     VerticalLayout {
         padding: 24px; spacing: 16px; alignment: start;
@@ -11,6 +13,8 @@ export component AppWindow inherits Window {
             Choice { label: "Buffer"; options: ["Normal · 150 MB", "Small · 50 MB", "Large · 500 MB"]; }
         }
         Choice { label: "Single"; options: ["Only option"]; }
-        Text { text: root.last == "" ? "Pick an option" : "Selected " + root.last; color: white; }
+        Text { text: root.last == "" ? "Pick an option" : "Selected " + root.last; color: Theme.text; }
     }
+    // Light mode check for the themed colours.
+    ThemeToggleButton { x: parent.width - self.width - 12px; y: 8px; text: Theme.light ? "Dark mode" : "Light mode"; clicked => { Theme.light = !Theme.light; } }
 }

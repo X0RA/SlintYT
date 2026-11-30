@@ -178,6 +178,15 @@ pub(super) fn wire(app: &AppWindow, runtime: tokio::runtime::Handle) {
         });
 }
 
+/// Forgets every downloaded avatar, for Settings → Storage. Channel avatar
+/// URLs are kept, so rows can download them again. Runs on the UI thread.
+pub(super) fn clear() {
+    AVATARS.with_borrow_mut(|avatars| {
+        avatars.images = LruCache::new(LIMIT);
+        avatars.failed.clear();
+    });
+}
+
 /// Remembers a channel's avatar, or fills in one seen earlier when the row has none.
 pub(super) fn channel_avatar(channel_id: &str, avatar: String) -> String {
     if channel_id.is_empty() {

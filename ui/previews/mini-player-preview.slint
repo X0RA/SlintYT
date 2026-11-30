@@ -1,0 +1,45 @@
+import { Button, Palette } from "std-widgets.slint";
+import { MiniPlayer } from "../components/mini-player.slint";
+import { AppState } from "../state.slint";
+export { AppState, BrowserProfile, VideoData, FeedSection, CommentData, Breadcrumb, LinkData, BlockedChannelData } from "../state.slint";
+
+export component AppWindow inherits Window {
+    title: "Mini-player preview";
+    width: 600px; height: 420px; background: #0e0e10;
+    in-out property <bool> mock-narrow: false;
+    in-out property <string> last-action: "Hover the card to test controls";
+
+    init => {
+        Palette.color-scheme = ColorScheme.dark;
+        AppState.player-open = true;
+        AppState.player-minimized = true;
+        AppState.player-texture = @image-url("mock-thumbnail.svg");
+        AppState.player-title = "Building a Desktop YouTube Client in Rust & Slint";
+        AppState.player-channel = "Example Workshop";
+        AppState.player-position = 420;
+        AppState.player-duration = 1200;
+        AppState.player-paused = false;
+    }
+
+    VerticalLayout {
+        padding: 20px; spacing: 16px;
+        HorizontalLayout { spacing: 8px;
+            Button { text: "Narrow (" + (root.mock-narrow ? "on" : "off") + ")"; clicked => { root.mock-narrow = !root.mock-narrow; } }
+            Button { text: AppState.player-paused ? "Resume" : "Pause"; clicked => { AppState.player-paused = !AppState.player-paused; } }
+            Button { text: "Progress 85%"; clicked => { AppState.player-position = 1020; } }
+        }
+        Text { text: root.last-action; color: #a1a1aa; font-size: 13px; }
+        Rectangle {
+            vertical-stretch: 1;
+            MiniPlayer {
+                narrow: root.mock-narrow;
+                x: parent.width - self.width;
+                y: parent.height - self.height;
+                toggle => { AppState.player-paused = !AppState.player-paused; root.last-action = "Toggle play/pause"; }
+                next => { root.last-action = "Next video"; }
+                expand => { root.last-action = "Expand to full player"; }
+                close => { root.last-action = "Close playback"; }
+            }
+        }
+    }
+}

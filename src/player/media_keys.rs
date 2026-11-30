@@ -144,7 +144,8 @@ impl NowPlaying {
     }
 
     fn art_url(&self) -> Option<String> {
-        (!self.id.is_empty()).then(|| format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", self.id))
+        (!self.id.is_empty() && !self.id.contains(':'))
+            .then(|| format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", self.id))
     }
 
     fn same_track(&self, other: &Self) -> bool {
@@ -881,5 +882,11 @@ mod tests {
         }
         let stopped = metadata(&NowPlaying::default());
         assert_eq!(stopped.len(), 1);
+        let twitch = NowPlaying {
+            id: "twitch:12345".into(),
+            ..now
+        };
+        assert!(twitch.art_url().is_none());
+        assert!(!metadata(&twitch).contains_key("mpris:artUrl"));
     }
 }

@@ -141,6 +141,15 @@ fn show_qualities(app: &AppWindow, owner: &Arc<Playback>, catalogue: quality::Ca
             },
         );
     }
+    let available = std::iter::once(true)
+        .chain(
+            catalogue
+                .options
+                .iter()
+                .map(|choice| choice.media.is_some()),
+        )
+        .collect::<Vec<_>>();
+    state.set_player_quality_available(slint::ModelRc::new(slint::VecModel::from(available)));
     *owner.choices.write().unwrap() = catalogue.options;
     state.set_player_qualities(slint::ModelRc::new(slint::VecModel::from(labels)));
     state.set_player_quality_details(slint::ModelRc::new(slint::VecModel::from(details)));
@@ -524,7 +533,19 @@ impl Playback {
     fn play(self: &Arc<Self>, app: &AppWindow, id: String, title: String, entry: Option<usize>) {
         use slint::{Model, ModelRc, VecModel};
         let state = app.global::<AppState>();
-        self.queue.lock().unwrap().current = entry;
+        {
+            let mut queue = self.queue.lock().unwrap();
+            queue.current = entry;
+            queue.waiting_for_page = false;
+        }
+        if entry.is_some_and(|index| {
+            index + 2 >= state.get_videos().row_count() || state.get_playlist_shuffle()
+        }) && state.get_has_more()
+            && !state.get_busy()
+            && !state.get_refreshing()
+        {
+            state.invoke_reload(true);
+        }
         state.set_player_playlist_index(entry.map_or(-1, |i| i as i32));
         let mut trail = if state.get_player_open() {
             state.get_breadcrumbs().iter().collect::<Vec<_>>()
@@ -801,7 +822,7 @@ impl Playback {
                                     position: f64::from(position),
                                     tracking,
                                     paused: start.paused,
-                                    speed,
+                                    speed: app.global::<AppState>().get_player_speed(),
                                 })
                                 .map_err(|_| anyhow::anyhow!("Playback worker stopped"))
                         });
@@ -1010,6 +1031,7 @@ fn fail(app: &AppWindow, message: &str) {
     state.set_player_loading(false);
     state.set_player_buffering(false);
     state.set_player_subtitles_loading(false);
+    state.set_player_qualities_loading(false);
     state.set_player_error(message.into());
     media_keys::refresh(app);
     sleep_inhibitor::refresh(app);
@@ -1119,6 +1141,28 @@ pub fn install(app: &AppWindow, runtime: Handle) -> Arc<Playback> {
         }
     });
     let (weak, owner) = (app.as_weak(), player.clone());
+    state.on_playlist_page_finished(move |success| {
+        use slint::Model;
+        let Some(app) = weak.upgrade() else { return };
+        let ui = app.global::<AppState>();
+        if ui.get_view_kind() != 4 || ui.get_player_playlist_index() < 0 {
+            return;
+        }
+        let mut queue = owner.queue.lock().unwrap();
+        if success {
+            queue.append_page(ui.get_videos().iter().map(queue::Entry::from));
+        }
+        let waiting = std::mem::take(&mut queue.waiting_for_page);
+        drop(queue);
+        if waiting {
+            if success {
+                ui.invoke_player_next();
+            } else {
+                ui.set_toast("Could not load the next playlist page".into());
+            }
+        }
+    });
+    let (weak, owner) = (app.as_weak(), player.clone());
     state.on_play_playlist_entry(move |index| {
         use slint::Model;
         let Some(app) = weak.upgrade() else { return };
@@ -1129,10 +1173,7 @@ pub fn install(app: &AppWindow, runtime: Handle) -> Arc<Playback> {
         let entries = ui
             .get_videos()
             .iter()
-            .map(|row| queue::Entry {
-                id: row.id.to_string(),
-                title: row.title.to_string(),
-            })
+            .map(queue::Entry::from)
             .collect::<Vec<_>>();
         let Some(row) = entries.get(index as usize).cloned() else {
             return;
@@ -1182,6 +1223,11 @@ pub fn install(app: &AppWindow, runtime: Handle) -> Arc<Playback> {
                 };
                 if let Some((index, row)) = next {
                     owner.play(&app, row.id, row.title, Some(index));
+                } else if ui.get_view_kind() == 4 && ui.get_has_more() {
+                    owner.queue.lock().unwrap().waiting_for_page = true;
+                    if !ui.get_busy() && !ui.get_refreshing() {
+                        ui.invoke_reload(true);
+                    }
                 } else {
                     ui.set_toast("No next video available".into());
                 }
@@ -1212,7 +1258,11 @@ pub fn install(app: &AppWindow, runtime: Handle) -> Arc<Playback> {
                 ui.set_breadcrumbs(ModelRc::new(VecModel::from(trail)));
                 ui.set_player_video_id(row.id.clone());
                 ui.set_player_playlist_index(row.playlist_index);
-                owner.queue.lock().unwrap().current = usize::try_from(row.playlist_index).ok();
+                {
+                    let mut queue = owner.queue.lock().unwrap();
+                    queue.current = usize::try_from(row.playlist_index).ok();
+                    queue.waiting_for_page = false;
+                }
                 ui.set_scroll_reset(ui.get_scroll_reset() + 1);
                 owner.load(
                     &app,
@@ -1328,6 +1378,9 @@ pub fn install(app: &AppWindow, runtime: Handle) -> Arc<Playback> {
             let Some(choice) = choices.get(index as usize - 1) else {
                 return;
             };
+            if choice.media.is_none() {
+                return;
+            }
             Some(choice.key.clone())
         };
         let (id, title) = owner.current.lock().unwrap().clone();
@@ -1451,11 +1504,20 @@ pub fn install(app: &AppWindow, runtime: Handle) -> Arc<Playback> {
             ));
         }
     });
-    let owner = player.clone();
+    let (weak, owner) = (app.as_weak(), player.clone());
     state.on_player_volume_changed(move |volume| {
         if volume.is_finite()
             && let Some(commands) = &owner.commands
         {
+            if let Some(app) = weak.upgrade() {
+                let ui = app.global::<AppState>();
+                ui.set_player_volume(volume.clamp(0., 100.));
+                if volume > 0. && ui.get_player_muted() {
+                    ui.set_player_muted(false);
+                    let _ =
+                        commands.send(Command::Mute(owner.epoch.load(Ordering::Acquire), false));
+                }
+            }
             let _ = commands.send(Command::Volume(
                 owner.epoch.load(Ordering::Acquire),
                 volume.clamp(0., 100.),

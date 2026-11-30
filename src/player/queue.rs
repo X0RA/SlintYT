@@ -5,13 +5,27 @@ pub(super) struct Entry {
     pub title: String,
 }
 
+impl From<crate::VideoData> for Entry {
+    fn from(row: crate::VideoData) -> Self {
+        Self {
+            id: row.id.to_string(),
+            title: row.title.to_string(),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Queue {
     pub entries: Vec<Entry>,
+    pub waiting_for_page: bool,
     pub current: Option<usize>,
 }
 
 impl Queue {
+    pub fn append_page(&mut self, rows: impl Iterator<Item = Entry>) {
+        self.entries.extend(rows.skip(self.entries.len()));
+    }
+
     pub fn next(&self, shuffle: bool, random: usize) -> Option<usize> {
         let current = self.current?;
         let count = self.entries.len();
@@ -41,6 +55,7 @@ mod tests {
                 })
                 .collect(),
             current: Some(0),
+            ..Default::default()
         };
         let mut played = vec![queue.entries[0].id.clone()];
         while let Some(next) = queue.next(false, 0) {
@@ -52,6 +67,27 @@ mod tests {
         assert_eq!(queue.next(false, 0), Some(3));
         queue.current = None;
         assert_eq!(queue.next(false, 0), None);
+    }
+
+    #[test]
+    fn continuation_keeps_cursor_and_includes_repeated_ids() {
+        let page = || {
+            ["a", "a", "b"].into_iter().map(|id| Entry {
+                id: id.into(),
+                title: id.into(),
+            })
+        };
+        let mut queue = Queue {
+            current: Some(0),
+            ..Default::default()
+        };
+        queue.append_page(page().take(1));
+        assert_eq!(queue.next(false, 0), None);
+        queue.append_page(page());
+        queue.append_page(page());
+        assert_eq!(queue.entries.len(), 3);
+        assert_eq!(queue.next(false, 0), Some(1));
+        assert_eq!(queue.next(true, 1), Some(2));
     }
 
     #[test]

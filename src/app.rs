@@ -580,14 +580,12 @@ fn apply_sync_status(app: &AppWindow, status: crate::watch::SyncStatus) {
 
 fn publish_watch(weak: &slint::Weak<AppWindow>, session: &Session, videos: &mut [Video]) {
     session.annotate(videos);
-    let flags: Vec<_> = videos
+    let flags: std::collections::HashMap<_, _> = videos
         .iter()
         .map(|v| {
             (
-                v.id.clone(),
-                v.playlist,
-                v.watched,
-                v.watch_progress.map(i32::from).unwrap_or(-1),
+                (slint::SharedString::from(v.id.as_str()), v.playlist),
+                (v.watched, v.watch_progress.map(i32::from).unwrap_or(-1)),
             )
         })
         .collect();
@@ -598,10 +596,8 @@ fn publish_watch(weak: &slint::Weak<AppWindow>, session: &Session, videos: &mut 
         let state = app.global::<AppState>();
         state.set_watch_note(note.into());
         let model = state.get_videos();
-        for (index, (id, playlist, watched, progress)) in flags.into_iter().enumerate() {
-            if let Some(mut row) = model.row_data(index)
-                && row.id == id
-                && row.playlist == playlist
+        for (index, mut row) in model.iter().enumerate() {
+            if let Some(&(watched, progress)) = flags.get(&(row.id.clone(), row.playlist))
                 && (row.watched != watched || row.watch_progress != progress)
             {
                 row.watched = watched;
@@ -1451,7 +1447,9 @@ fn publish_feed(
     if let Some(info) = &channel {
         let (url, id, weak) = (info.banner.clone(), info.id.clone(), weak.clone());
         tokio::spawn(async move {
-            if let Ok(pixels) = youtube::download_thumbnail(&reqwest::Client::new(), &url).await {
+            if let Ok(http) = thumbnail_client()
+                && let Ok(pixels) = youtube::download_thumbnail(&http, &url).await
+            {
                 update(&weak, move |app| {
                     if app.global::<AppState>().get_channel_id() == id {
                         app.global::<AppState>()
@@ -1529,6 +1527,9 @@ fn publish_feed(
             "".into()
         });
         state.set_watch_note(note.into());
+        if !busy && !refreshing && state.get_view_kind() == 4 {
+            state.invoke_playlist_page_finished(true);
+        }
         if !title.is_empty() {
             state.set_page_title(title.into());
         }
@@ -1552,6 +1553,9 @@ fn fail_page(
         state.set_busy(false);
         state.set_refreshing(false);
         state.set_status("".into());
+        if state.get_view_kind() == 4 {
+            state.invoke_playlist_page_finished(false);
+        }
     });
 }
 
@@ -1664,10 +1668,7 @@ fn thumbnails(
 ) {
     let weak = weak.clone();
     tokio::spawn(async move {
-        let Ok(http) = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-        else {
+        let Ok(http) = thumbnail_client() else {
             return;
         };
         let semaphore = Arc::new(tokio::sync::Semaphore::new(6));
@@ -1709,12 +1710,13 @@ fn thumbnails(
                             return;
                         }
                         let model = app.global::<AppState>().get_videos();
-                        if let Some(mut row) = model.row_data(index) {
-                            if row.id != video.id {
-                                return;
+                        let targets = thumbnail_rows(&model, index, &video.id, video.playlist);
+                        if !targets.is_empty() {
+                            let image = thumbnail_image(&pixels);
+                            for (index, mut row) in targets {
+                                row.thumbnail = image.clone();
+                                model.set_row_data(index, row);
                             }
-                            row.thumbnail = thumbnail_image(&pixels);
-                            model.set_row_data(index, row);
                         }
                     });
                 }
@@ -1722,6 +1724,57 @@ fn thumbnails(
         }
         while jobs.join_next().await.is_some() {}
     });
+}
+
+fn thumbnail_client() -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+}
+
+fn thumbnail_rows(
+    model: &ModelRc<VideoData>,
+    index: usize,
+    id: &str,
+    playlist: bool,
+) -> Vec<(usize, VideoData)> {
+    let matches = |row: &VideoData| row.id == id && row.playlist == playlist;
+    if let Some(row) = model.row_data(index).filter(matches) {
+        return vec![(index, row)];
+    }
+    model
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| matches(row))
+        .collect()
+}
+
+#[cfg(test)]
+#[test]
+fn thumbnails_follow_reordered_rows_and_preserve_duplicate_playlist_entries() {
+    let rows = [
+        ("other", false),
+        ("video", true),
+        ("video", false),
+        ("video", false),
+    ]
+    .map(|(id, playlist)| VideoData {
+        id: id.into(),
+        playlist,
+        ..Default::default()
+    });
+    let model = ModelRc::new(VecModel::from(rows.to_vec()));
+    let moved: Vec<_> = thumbnail_rows(&model, 0, "video", false)
+        .into_iter()
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(moved, vec![2, 3]);
+    let exact: Vec<_> = thumbnail_rows(&model, 3, "video", false)
+        .into_iter()
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(exact, vec![3]);
+    assert!(thumbnail_rows(&model, 0, "missing", false).is_empty());
 }
 
 pub(crate) fn thumbnail_image(pixels: &youtube::Pixels) -> slint::Image {
@@ -1734,10 +1787,7 @@ pub(crate) fn thumbnail_image(pixels: &youtube::Pixels) -> slint::Image {
 }
 
 async fn warm_thumbnails(videos: &[Video], images: ThumbnailCache) {
-    let Ok(http) = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-    else {
+    let Ok(http) = thumbnail_client() else {
         return;
     };
     let mut jobs = tokio::task::JoinSet::new();

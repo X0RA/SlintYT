@@ -218,6 +218,7 @@ export component VideoPlayer inherits Rectangle {
                                 buffered: AppState.player-buffered;
                                 enabled: root.playable && AppState.player-duration > 0;
                                 changed(value) => { root.seek-position = value; root.seeking = true; root.show-controls(); }
+                                cancelled => { root.seeking = false; }
                                 released(value) => { root.seek(value); AppState.player-position = value; root.seeking = false; }
                                 hovered(value) => { AppState.player-preview(value); }
                                 hover-left => { AppState.player-preview-end(); }
@@ -290,7 +291,7 @@ export component VideoPlayer inherits Rectangle {
                                 if root.menu == 2 : VerticalLayout {
                                     if AppState.player-qualities-loading : Text { height: 30px; x: 12px; text: "Loading more formats…"; color: Theme.subtle; font-size: 11px; vertical-alignment: center; }
                                     if AppState.player-quality-note != "" : Text { x: 12px; text: AppState.player-quality-note; color: Theme.subtle; font-size: 11px; wrap: word-wrap; }
-                                    for label[index] in AppState.player-qualities : MenuItem { text: label; detail: AppState.player-quality-details[index]; checked: AppState.player-quality-index == index; clicked => { root.select-quality(index); root.menu = 0; } }
+                                    for label[index] in AppState.player-qualities : MenuItem { enabled: index == 0 || AppState.player-quality-available[index]; text: label; detail: AppState.player-quality-details[index]; checked: AppState.player-quality-index == index; clicked => { root.select-quality(index); root.menu = 0; } }
                                 }
                                 if root.menu == 3 : VerticalLayout {
                                     if AppState.player-subtitles-loading : Text {

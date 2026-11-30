@@ -61,6 +61,7 @@ pub(super) enum Update {
     Quality(StreamQuality),
     Duration(f64),
     Volume(f64),
+    Muted(bool),
     Buffering(bool),
     Ended(bool),
     Subtitle { index: i32, note: String },
@@ -172,6 +173,7 @@ pub(super) fn publish(
                 state.set_player_current_quality(quality.label(state.get_player_twitch()).into())
             }
             Update::Duration(v) if v.is_finite() => state.set_player_duration(v.max(0.) as f32),
+            Update::Muted(v) => state.set_player_muted(v),
             Update::Volume(v) if v.is_finite() => state.set_player_volume(v as f32),
             Update::Buffering(v) => state.set_player_buffering(v),
             Update::Ended(v) => {
@@ -246,6 +248,7 @@ fn observer(engine: &Mpv) -> libmpv2::Result<Mpv> {
         (9, "video-params/h", Format::Int64),
         (10, "video-format", Format::String),
         (11, "container-fps", Format::Double),
+        (12, "mute", Format::Flag),
     ] {
         client.observe_property(name, format, index)?;
     }
@@ -305,6 +308,22 @@ fn current_quality(engine: &Mpv) -> Option<Update> {
     // Preserve the last known quality at EOF, when video properties disappear.
     // A new load explicitly clears it before its property observer is created.
     (quality.resolution > 0).then_some(Update::Quality(quality))
+}
+
+fn seek(
+    engine: &Mpv,
+    tracker: &mut Option<super::progress::Tracker>,
+    seconds: f32,
+    play: bool,
+) -> libmpv2::Result<()> {
+    if let Some(tracker) = tracker {
+        tracker.seek(true);
+    }
+    engine.command("seek", &[&seconds.to_string(), "absolute"])?;
+    if play {
+        engine.set_property("pause", false)?;
+    }
+    Ok(())
 }
 
 fn sample_progress(engine: &Mpv, tracker: &mut Option<super::progress::Tracker>) {
@@ -367,12 +386,20 @@ pub fn start(
         let mut events: Option<(u64, Mpv, Option<u16>)> = None;
         let mut loaded = false;
         let mut seeking = false;
+        let mut pending_seek = None;
         let mut subtitle = None;
         let mut tracker: Option<super::progress::Tracker> = None;
         let mut sampled = Instant::now();
         let mut shutdown = None;
         loop {
-            match receiver.recv_timeout(Duration::from_millis(10)) {
+            let command = if events.is_some() {
+                receiver.recv_timeout(Duration::from_millis(10))
+            } else {
+                receiver
+                    .recv()
+                    .map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+            };
+            match command {
                 Ok(Command::Shutdown(done)) => {
                     shutdown = done;
                     break;
@@ -408,6 +435,7 @@ pub fn start(
                     }
                     let result = match command {
                         Command::Stop(_) => {
+                            pending_seek = None;
                             tracker = None;
                             events = None;
                             loaded = false;
@@ -459,6 +487,16 @@ pub fn start(
                                 Ok(())
                             })()
                         }
+                        Command::Volume(_, volume) => {
+                            engine.set_property("volume", f64::from(volume))
+                        }
+                        Command::Speed(_, speed) => engine.set_property("speed", f64::from(speed)),
+                        Command::Mute(_, muted) => engine.set_property("mute", muted),
+                        Command::Seek(_, seconds) | Command::SeekAndPlay(_, seconds) if !loaded => {
+                            pending_seek =
+                                Some((epoch, seconds, matches!(command, Command::SeekAndPlay(..))));
+                            Ok(())
+                        }
                         _ if !events.as_ref().is_some_and(|(e, _, _)| *e == epoch) => Ok(()),
                         Command::Tracking { tracking, .. } => {
                             let replacement =
@@ -483,25 +521,12 @@ pub fn start(
                                 engine.command("cycle", &["pause"])
                             }
                         }
-                        Command::Seek(_, seconds) => {
-                            if let Some(tracker) = &mut tracker {
-                                tracker.seek(true);
-                            }
-                            engine.command("seek", &[&seconds.to_string(), "absolute"])
-                        }
-                        Command::SeekAndPlay(_, seconds) => {
-                            if let Some(tracker) = &mut tracker {
-                                tracker.seek(true);
-                            }
-                            engine
-                                .command("seek", &[&seconds.to_string(), "absolute"])
-                                .and_then(|()| engine.set_property("pause", false))
-                        }
-                        Command::Volume(_, volume) => {
-                            engine.set_property("volume", f64::from(volume))
-                        }
-                        Command::Speed(_, speed) => engine.set_property("speed", f64::from(speed)),
-                        Command::Mute(_, muted) => engine.set_property("mute", muted),
+                        Command::Seek(_, seconds) | Command::SeekAndPlay(_, seconds) => seek(
+                            &engine,
+                            &mut tracker,
+                            seconds,
+                            matches!(command, Command::SeekAndPlay(..)),
+                        ),
                         Command::FrameStep(_, back, _) => {
                             if back && let Some(tracker) = &mut tracker {
                                 tracker.seek(true);
@@ -546,11 +571,15 @@ pub fn start(
                 sample_progress(&engine, &mut tracker);
                 sampled = Instant::now();
             }
+            let mut idle = false;
             if let Some((epoch, client, http_status)) = events.as_mut() {
                 for _ in 0..64 {
                     let Some(event) = client.wait_event(0.) else {
                         break;
                     };
+                    if matches!(&event, Ok(Event::EndFile(_)) | Err(_)) {
+                        idle = engine.get_property::<bool>("idle-active").unwrap_or(false);
+                    }
                     let update = match event {
                         #[cfg(test)]
                         Ok(Event::AudioReconfig) => {
@@ -599,13 +628,23 @@ pub fn start(
                                     .unwrap_or(0),
                                 Ordering::Release,
                             );
-                            Some(Update::Loaded)
+                            if let Some((requested_epoch, seconds, play)) = pending_seek.take()
+                                && requested_epoch == *epoch
+                            {
+                                match seek(&engine, &mut tracker, seconds, play) {
+                                    Ok(()) => Some(Update::Loaded),
+                                    Err(error) => Some(Update::Error(error, None)),
+                                }
+                            } else {
+                                Some(Update::Loaded)
+                            }
                         }
                         Ok(Event::PropertyChange { name, change, .. }) => match (name, change) {
                             ("pause", PropertyData::Flag(v)) => Some(Update::Paused(v)),
                             ("time-pos", PropertyData::Double(v)) => Some(Update::Position(v)),
                             ("speed", PropertyData::Double(v)) => Some(Update::Speed(v)),
                             ("duration", PropertyData::Double(v)) => Some(Update::Duration(v)),
+                            ("mute", PropertyData::Flag(v)) => Some(Update::Muted(v)),
                             ("volume", PropertyData::Double(v)) => Some(Update::Volume(v)),
                             ("paused-for-cache", PropertyData::Flag(v)) => {
                                 Some(Update::Buffering(v))
@@ -650,6 +689,11 @@ pub fn start(
                     };
                     publish(&weak, current.clone(), *epoch, update);
                 }
+            }
+            if idle {
+                loaded = false;
+                events = None;
+                tracker = None;
             }
         }
         sample_progress(&engine, &mut tracker);

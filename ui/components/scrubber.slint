@@ -11,6 +11,7 @@ export component Scrubber inherits Rectangle {
     in property <string> label;
     callback changed(float);
     callback released(float);
+    callback cancelled();
     // Pointer position for a preview shown above the bar, passed as a child.
     callback hovered(float);
     callback hover-left();
@@ -43,6 +44,7 @@ export component Scrubber inherits Rectangle {
         enabled: root.enabled; mouse-cursor: pointer;
         pointer-event(event) => {
             if event.kind == PointerEventKind.down { root.changed(root.at(self.mouse-x)); }
+            if event.kind == PointerEventKind.cancel { root.cancelled(); }
             if event.kind == PointerEventKind.up { root.released(root.at(self.mouse-x)); }
         }
         moved => { if self.pressed { root.changed(root.at(self.mouse-x)); } }

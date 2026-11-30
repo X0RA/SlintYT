@@ -14,7 +14,6 @@ export component VideoDetails inherits Rectangle {
     play-comment-timestamp(link) => { AppState.play-comment-timestamp(link); }
     private property <bool> expanded: false;
     private property <bool> save-open: false;
-    private property <string> reply-id;
     private property <int> columns: max(1, min(4, floor((root.width + 20px) / 310px)));
     min-width: 0px;
     min-height: layout.preferred-height;
@@ -98,13 +97,13 @@ export component VideoDetails inherits Rectangle {
                         StyledText { text: root.format-comment(item.text); default-color: #d4d4d8; default-font-size: 14px; link-color: #88b4ee; link-clicked(link) => { root.play-comment-timestamp(link); } }
                         HorizontalLayout { alignment: start; spacing: 4px; cross-axis-alignment: center;
                             ActionButton { height: 36px; icon-size: 16px; text: item.likes; icon: "like"; tip: item.liked ? "Unlike comment" : "Like comment"; quiet: true; active: item.liked; enabled: item.can-like && !AppState.action-busy; clicked => { AppState.toggle-comment-like(item.id); } }
-                            ActionButton { height: 36px; text: "Reply"; quiet: true; clicked => { root.reply-id = root.reply-id == item.id ? "" : item.id; } }
+                            ActionButton { height: 36px; text: "Reply"; quiet: true; enabled: !AppState.action-busy; clicked => { AppState.reply-id = AppState.reply-id == item.id ? "" : item.id; } }
                             if item.replies > 0 : ActionButton { height: 36px; icon-size: 16px; text: item.expanded ? "Hide replies" : item.replies + " replies"; icon: "down"; quiet: true; enabled: !AppState.comments-loading; clicked => { AppState.load-replies(item.id,false); } }
                         }
                         if item.expanded && item.token != "" : HorizontalLayout { alignment: start;
                             ActionButton { text: "Load more replies"; quiet: true; enabled: !AppState.comments-loading; clicked => { AppState.load-replies(item.id,true); } }
                         }
-                        if root.reply-id == item.id : PillInput { placeholder: "Write a reply…"; accepted(text) => { AppState.submit-comment(text,item.id); } }
+                        if AppState.reply-id == item.id : PillInput { enabled: !AppState.action-busy; placeholder: "Write a reply…"; accepted(text) => { AppState.submit-comment(text,item.id); } }
                     }
                 }
             }
@@ -128,7 +127,7 @@ export component VideoDetails inherits Rectangle {
             }
         }
     }
-    KeyBinding { keys: @keys(Escape); enabled: root.save-open || root.reply-id != ""; activated => { root.save-open = false; root.reply-id = ""; } }
+    KeyBinding { keys: @keys(Escape); enabled: root.save-open || AppState.reply-id != ""; activated => { root.save-open = false; AppState.reply-id = ""; } }
     }
 
 }

@@ -31,13 +31,16 @@ impl Renderer {
 
     pub fn render(&mut self, width: u32, height: u32) -> Result<Option<slint::Image>> {
         let (width, height) = (width.max(1), height.max(1));
-        if self.texture.width != width || self.texture.height != height {
-            self.texture = Texture::new(self.texture.gl.clone(), width, height)?;
-            self.published = false;
-        }
+        // Keep the published texture alive if rendering its replacement fails.
+        let replacement = if self.texture.width != width || self.texture.height != height {
+            Some(Texture::new(self.texture.gl.clone(), width, height)?)
+        } else {
+            None
+        };
+        let target = replacement.as_ref().unwrap_or(&self.texture);
         self.context.update();
         unsafe {
-            let gl = &self.texture.gl;
+            let gl = &target.gl;
             let previous_draw =
                 NonZeroU32::new(gl.get_parameter_i32(glow::DRAW_FRAMEBUFFER_BINDING) as u32)
                     .map(glow::NativeFramebuffer);
@@ -45,7 +48,7 @@ impl Renderer {
                 NonZeroU32::new(gl.get_parameter_i32(glow::READ_FRAMEBUFFER_BINDING) as u32)
                     .map(glow::NativeFramebuffer);
             let rendered = self.context.render(
-                self.texture.fbo.0.get() as i32,
+                target.fbo.0.get() as i32,
                 width as i32,
                 height as i32,
                 false,
@@ -53,6 +56,10 @@ impl Renderer {
             gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, previous_draw);
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, previous_read);
             rendered.map_err(|_| anyhow!("Could not render the video frame."))?;
+        }
+        if let Some(texture) = replacement {
+            self.texture = texture;
+            self.published = false;
         }
         #[cfg(test)]
         super::smoke::record_frame(&self.texture);

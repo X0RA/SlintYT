@@ -12,7 +12,13 @@ use std::{
     collections::{BTreeMap, HashSet},
     rc::Rc,
     sync::mpsc,
+    time::Instant,
 };
+
+const MAX_ROWS: usize = 400;
+const KEEP_BACK_WINDOWS: u64 = 2;
+const MAX_CACHED_WINDOWS: usize = 16;
+const MAX_TICK_ELAPSED: Duration = Duration::from_secs(30);
 
 struct Reply {
     epoch: u64,
@@ -26,6 +32,7 @@ struct Timeline {
     epoch: u64,
     first: u64,
     position: f64,
+    last_tick: Option<Instant>,
     windows: BTreeMap<u64, Vec<Comment>>,
     complete: HashSet<u64>,
     job: Option<tokio::task::JoinHandle<()>>,
@@ -82,6 +89,7 @@ pub(super) fn wire(app: &AppWindow, runtime: tokio::runtime::Handle) {
                 data.complete.clear();
                 data.shown.clear();
                 data.position = -100.;
+                data.last_tick = None;
                 data.older = false;
                 ui.set_chat_rows(ModelRc::default());
                 ui.set_chat_error("".into());
@@ -103,9 +111,12 @@ pub(super) fn wire(app: &AppWindow, runtime: tokio::runtime::Handle) {
                     return;
                 }
             };
+            let now = Instant::now();
+            let elapsed = data.last_tick.map(|t| now.saturating_duration_since(t));
             let position = f64::from(ui.get_player_position()).max(0.);
+            let speed = f64::from(ui.get_player_speed());
             let current = position as u64 / WINDOW * WINDOW;
-            let seek = (position - data.position).abs() > 5. || position < data.position - 0.5;
+            let seek = is_seek(data.position, position, elapsed, speed);
             if seek {
                 data.cancel();
                 data.first = current.saturating_sub(WINDOW);
@@ -116,15 +127,38 @@ pub(super) fn wire(app: &AppWindow, runtime: tokio::runtime::Handle) {
                 ui.set_chat_reset(ui.get_chat_reset().wrapping_add(1));
             }
             data.position = position;
+            data.last_tick = Some(now);
             if data.retry {
                 data.retry = false;
                 ui.set_chat_error("".into());
             }
+            let min_first = current.saturating_sub((MAX_CACHED_WINDOWS as u64 - 2) * WINDOW);
             if data.older {
                 data.older = false;
-                data.first = data.first.saturating_sub(WINDOW);
+                data.first = data.first.saturating_sub(WINDOW).max(min_first);
+                ui.set_chat_follow(false);
                 ui.set_chat_error("".into());
             }
+            let ahead = if position as u64 % WINDOW > WINDOW - 30 {
+                current + WINDOW
+            } else {
+                current
+            };
+            let follow = ui.get_chat_follow();
+            if follow {
+                data.first = data
+                    .first
+                    .max(current.saturating_sub(KEEP_BACK_WINDOWS * WINDOW));
+            } else {
+                data.first = data.first.max(min_first);
+            }
+            let data = &mut *data;
+            let first = data.first;
+            let keep_end = ahead + WINDOW;
+            data.windows
+                .retain(|&start, _| start >= first && start <= keep_end);
+            data.complete
+                .retain(|&start| start >= first && start <= keep_end);
             for reply in receive.try_iter() {
                 if reply.epoch != data.epoch {
                     continue;
@@ -134,46 +168,65 @@ pub(super) fn wire(app: &AppWindow, runtime: tokio::runtime::Handle) {
                 }
                 match reply.result {
                     Ok(rows) => {
-                        if reply.complete {
-                            data.complete.insert(reply.start);
+                        if reply.start >= data.first && reply.start <= keep_end {
+                            if reply.complete {
+                                data.complete.insert(reply.start);
+                            }
+                            data.windows.insert(reply.start, rows);
                         }
-                        data.windows.insert(reply.start, rows);
                     }
                     Err(e) => ui.set_chat_error(format!("{e:#}").into()),
                 }
             }
-            let comments = visible(&data.windows, data.first, position);
-            let ids: Vec<_> = comments.iter().map(|c| c.id.clone()).collect();
-            if ids != data.shown {
-                let rows: Vec<_> = comments.into_iter().map(row).collect();
-                // Preserve the model and its instantiated row anchor for both
-                // history prepends and new playback messages.
-                let offset = retained_offset(&ids, &data.shown);
-                if let Some(offset) = offset
-                    && let Some(model) = ui
+            let mut comments = visible(&data.windows, data.first, position);
+            if follow && comments.len() > MAX_ROWS {
+                comments.drain(..comments.len() - MAX_ROWS);
+            }
+            match diff_rows(&comments, &data.shown) {
+                RowDiff::Unchanged => {}
+                RowDiff::Patch {
+                    drop_front,
+                    prepend,
+                    append_from,
+                } => {
+                    if let Some(model) = ui
                         .get_chat_rows()
                         .as_any()
                         .downcast_ref::<VecModel<ChatRow>>()
-                {
-                    // Single-row notifications keep Slint's anchor intact even
-                    // when the prefix is larger than the visible row offset.
-                    for item in rows[..offset].iter().rev() {
-                        model.insert(0, item.clone());
+                    {
+                        for _ in 0..drop_front {
+                            model.remove(0);
+                        }
+                        // Single-row notifications keep Slint's anchor intact even
+                        // when the prefix is larger than the visible row offset.
+                        for comment in comments[..prepend].iter().rev() {
+                            model.insert(0, row(comment));
+                        }
+                        for comment in &comments[append_from..] {
+                            model.push(row(comment));
+                        }
+                        if drop_front > 0 {
+                            data.shown.drain(..drop_front);
+                        }
+                        if prepend > 0 {
+                            data.shown
+                                .splice(0..0, comments[..prepend].iter().map(|c| c.id.clone()));
+                        }
+                        data.shown
+                            .extend(comments[append_from..].iter().map(|c| c.id.clone()));
+                    } else {
+                        let rows: Vec<_> = comments.iter().map(|c| row(c)).collect();
+                        ui.set_chat_rows(ModelRc::new(VecModel::from(rows)));
+                        data.shown = comments.iter().map(|c| c.id.clone()).collect();
                     }
-                    for item in rows.into_iter().skip(offset + data.shown.len()) {
-                        model.push(item);
-                    }
-                } else {
-                    ui.set_chat_rows(ModelRc::new(VecModel::from(rows)));
                 }
-                data.shown = ids;
+                RowDiff::Replace => {
+                    let rows: Vec<_> = comments.iter().map(|c| row(c)).collect();
+                    ui.set_chat_rows(ModelRc::new(VecModel::from(rows)));
+                    data.shown = comments.iter().map(|c| c.id.clone()).collect();
+                }
             }
-            ui.set_chat_has_earlier(data.first > 0);
-            let ahead = if position as u64 % WINDOW > WINDOW - 30 {
-                current + WINDOW
-            } else {
-                current
-            };
+            ui.set_chat_has_earlier(data.first > min_first);
             let missing = std::iter::once(current)
                 .chain((data.first..=ahead).step_by(WINDOW as usize))
                 .find(|s| !data.complete.contains(s));
@@ -209,15 +262,75 @@ pub(super) fn wire(app: &AppWindow, runtime: tokio::runtime::Handle) {
     );
 }
 
-// Locate the retained contiguous rows; only actual replacements need a new model.
-fn retained_offset(ids: &[String], shown: &[String]) -> Option<usize> {
-    if shown.is_empty() {
-        return Some(0);
+fn is_seek(prev_position: f64, position: f64, elapsed: Option<Duration>, speed: f64) -> bool {
+    let Some(elapsed) = elapsed else {
+        return true;
+    };
+    if position < prev_position - 0.5 {
+        return true;
     }
-    let offset = ids.iter().position(|id| id == &shown[0])?;
-    ids.get(offset..offset + shown.len())
-        .filter(|retained| *retained == shown)
-        .map(|_| offset)
+    let expected = elapsed.min(MAX_TICK_ELAPSED).as_secs_f64() * speed.clamp(1., 4.);
+    position - prev_position > expected + 5.
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RowDiff {
+    Unchanged,
+    Patch {
+        drop_front: usize,
+        prepend: usize,
+        append_from: usize,
+    },
+    Replace,
+}
+
+// Locate retained contiguous rows so only newly added or trimmed rows touch the model.
+fn diff_rows(comments: &[&Comment], shown: &[String]) -> RowDiff {
+    if comments.len() == shown.len()
+        && comments
+            .iter()
+            .zip(shown)
+            .all(|(comment, id)| comment.id == *id)
+    {
+        return RowDiff::Unchanged;
+    }
+    if shown.is_empty() {
+        return RowDiff::Patch {
+            drop_front: 0,
+            prepend: 0,
+            append_from: 0,
+        };
+    }
+    if let Some(offset) = comments.iter().position(|c| c.id == shown[0])
+        && comments
+            .get(offset..offset + shown.len())
+            .is_some_and(|slice| slice.iter().zip(shown).all(|(c, id)| c.id == *id))
+    {
+        return RowDiff::Patch {
+            drop_front: 0,
+            prepend: offset,
+            append_from: offset + shown.len(),
+        };
+    }
+    if let Some(first) = comments.first()
+        && let Some(drop_front) = shown.iter().position(|id| *id == first.id)
+        && drop_front > 0
+    {
+        let kept = shown.len() - drop_front;
+        if comments.len() >= kept
+            && comments[..kept]
+                .iter()
+                .zip(&shown[drop_front..])
+                .all(|(c, id)| c.id == *id)
+        {
+            return RowDiff::Patch {
+                drop_front,
+                prepend: 0,
+                append_from: kept,
+            };
+        }
+    }
+    RowDiff::Replace
 }
 
 fn visible(windows: &BTreeMap<u64, Vec<Comment>>, first: u64, position: f64) -> Vec<&Comment> {
@@ -328,14 +441,72 @@ mod tests {
     #[test]
     fn history_updates_retain_existing_rows() {
         let ids = |values: &[&str]| values.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        let rows = |values: &[&str]| values.iter().map(|v| comment(v, 0.)).collect::<Vec<_>>();
         let shown = ids(&["b", "c"]);
+
+        let same = rows(&["b", "c"]);
+        let same_refs: Vec<_> = same.iter().collect();
+        assert_eq!(diff_rows(&same_refs, &shown), RowDiff::Unchanged);
+
+        let both = rows(&["a", "b", "c", "d"]);
+        let both_refs: Vec<_> = both.iter().collect();
         assert_eq!(
-            retained_offset(&ids(&["a", "b", "c", "d"]), &shown),
-            Some(1)
+            diff_rows(&both_refs, &shown),
+            RowDiff::Patch {
+                drop_front: 0,
+                prepend: 1,
+                append_from: 3,
+            }
         );
-        assert_eq!(retained_offset(&ids(&["b", "c", "d"]), &shown), Some(0));
-        assert_eq!(retained_offset(&ids(&["a", "b", "d"]), &shown), None);
-        assert_eq!(retained_offset(&ids(&["a"]), &[]), Some(0));
+
+        let append = rows(&["b", "c", "d"]);
+        let append_refs: Vec<_> = append.iter().collect();
+        assert_eq!(
+            diff_rows(&append_refs, &shown),
+            RowDiff::Patch {
+                drop_front: 0,
+                prepend: 0,
+                append_from: 2,
+            }
+        );
+
+        let rolling = rows(&["c", "d"]);
+        let rolling_refs: Vec<_> = rolling.iter().collect();
+        assert_eq!(
+            diff_rows(&rolling_refs, &shown),
+            RowDiff::Patch {
+                drop_front: 1,
+                prepend: 0,
+                append_from: 1,
+            }
+        );
+
+        let disjoint = rows(&["a", "b", "d"]);
+        let disjoint_refs: Vec<_> = disjoint.iter().collect();
+        assert_eq!(diff_rows(&disjoint_refs, &shown), RowDiff::Replace);
+
+        let initial = rows(&["a"]);
+        let initial_refs: Vec<_> = initial.iter().collect();
+        assert_eq!(
+            diff_rows(&initial_refs, &[]),
+            RowDiff::Patch {
+                drop_front: 0,
+                prepend: 0,
+                append_from: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn seek_detection_allows_high_speed_playback_and_ui_stalls() {
+        // First tick always initializes the window.
+        assert!(is_seek(-100., 0., None, 1.));
+        // Backward jump is a seek.
+        assert!(is_seek(50., 49., Some(Duration::from_millis(250)), 1.));
+        // Normal 3x playback during a 2.5s UI stall advances 7.5s without resetting.
+        assert!(!is_seek(10., 17.5, Some(Duration::from_millis(2500)), 3.));
+        // Explicit +10s skip during a 250ms tick at 3x is detected as a seek.
+        assert!(is_seek(10., 20., Some(Duration::from_millis(250)), 3.));
     }
 
     #[test]

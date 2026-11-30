@@ -1496,8 +1496,23 @@ pub struct Pixels {
     pub bytes: Vec<u8>,
 }
 
+fn is_twitch_cloudfront_host(host: &str) -> bool {
+    matches!(
+        host,
+        "d1m7jfoe9zdc1j.cloudfront.net"
+            | "d2e2de1etea730.cloudfront.net"
+            | "d2nvs31859zcd8.cloudfront.net"
+            | "d2vjef5jvl6bfs.cloudfront.net"
+            | "d3aqoihi2n8ty8.cloudfront.net"
+            | "dgeft87wbj63p.cloudfront.net"
+            | "dqrpb9wgowsf5.cloudfront.net"
+            | "ds0h3roq6wcgc.cloudfront.net"
+    )
+}
+
 fn image_url(url: &str) -> Result<reqwest::Url> {
     let url = reqwest::Url::parse(url)?;
+    let path = url.path();
     if url.scheme() != "https"
         || !url.host_str().is_some_and(|h| {
             h == "i.ytimg.com"
@@ -1505,6 +1520,13 @@ fn image_url(url: &str) -> Result<reqwest::Url> {
                 || h.ends_with(".googleusercontent.com")
                 || h.ends_with(".ggpht.com")
                 || h == "static-cdn.jtvnw.net"
+                || h.ends_with(".jtvnw.net")
+                || (h.starts_with("vod-") && h.ends_with(".twitch.tv"))
+                || (is_twitch_cloudfront_host(h)
+                    && (path.contains("/thumb/") || path.contains("/cf_vods/"))
+                    && (path.ends_with(".jpg")
+                        || path.ends_with(".jpeg")
+                        || path.ends_with(".png")))
         })
     {
         bail!("Unsupported thumbnail host");
@@ -2452,6 +2474,26 @@ mod tests {
         shelf["unrecognizedShelf"] = json!({});
         assert!(parse_home(&response(shelf).to_string()).is_err());
         assert!(parse_home(&response(json!({})).to_string()).is_err());
+    }
+
+    #[test]
+    fn allows_youtube_and_twitch_thumbnail_hosts() {
+        for ok in [
+            "https://i.ytimg.com/vi/abcdefghijk/hqdefault.jpg",
+            "https://static-cdn.jtvnw.net/cf_vods/d2nvs31859zcd8/abc/thumb/thumb0-320x180.jpg",
+            "https://vod-secure.twitch.tv/_404/404_processing_320x180.png",
+            "https://d2nvs31859zcd8.cloudfront.net/abc/thumb/thumb0-320x180.jpg",
+        ] {
+            assert!(image_url(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "http://i.ytimg.com/vi/abcdefghijk/hqdefault.jpg",
+            "https://d2nvs31859zcd8.cloudfront.net/private/secret.txt",
+            "https://untrusted.cloudfront.net/abc/thumb/thumb0-320x180.jpg",
+            "https://example.com/thumb/thumb0-320x180.jpg",
+        ] {
+            assert!(image_url(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

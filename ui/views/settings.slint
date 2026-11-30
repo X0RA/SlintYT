@@ -3,7 +3,6 @@ import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { ActionButton } from "../components/action-button.slint";
 import { Choice } from "../components/choice.slint";
-import { PillInput } from "../components/pill-input.slint";
 import { AppState } from "../state.slint";
 import { YtDlpSettings } from "../components/yt-dlp-settings.slint";
 import { AppUpdateSettings } from "../components/app-update-settings.slint";
@@ -21,7 +20,7 @@ component Switch inherits Rectangle {
     TouchArea { mouse-cursor: pointer; clicked => { root.toggle(); } }
 }
 // One setting: label and explanation on the left, a control on the right.
-// kind 0 = choice, 1 = switch, 2 = text field, 3 = action button.
+// kind 0 = choice, 1 = switch, 3 = action button, 4 = unavailable.
 component SettingRow inherits Rectangle {
     in property <string> label;
     in property <string> help;
@@ -30,7 +29,6 @@ component SettingRow inherits Rectangle {
     in property <string> action;
     in property <bool> first: false;
     in-out property <bool> checked: false;
-    in-out property <string> value;
     in-out property <int> current-index: 0;
     callback selected(int);
     callback toggled(bool);
@@ -44,9 +42,9 @@ component SettingRow inherits Rectangle {
             Text { text: root.label; color: Theme.text; font-size: 14px; font-weight: 500; }
             Text { text: root.help; color: Theme.subtle; font-size: 13px; wrap: word-wrap; }
         }
+        if root.kind == 4 : Text { text: "Unavailable"; color: Theme.subtle; font-size: 13px; }
         if root.kind == 0 : Choice { options: root.options; label: root.label; current-index <=> root.current-index; selected(index) => { root.selected(index); } }
         if root.kind == 1 : Switch { label: root.label; checked <=> root.checked; toggled(value) => { root.toggled(value); } }
-        if root.kind == 2 : PillInput { preferred-width: 280px; min-width: 140px; horizontal-stretch: 0; height: 40px; border-radius: 10px; placeholder: "deband=yes  video-sync=display-resample"; text <=> root.value; }
         if root.kind == 3 : ActionButton { height: 40px; text: root.action; outlined: true; clicked => { root.activated(); } }
     }
 }
@@ -121,24 +119,24 @@ export component SettingsPage inherits Rectangle {
                     if AppState.playback-previews && AppState.twitch-enabled : twitch-preview-quality-row := SettingRow { label: "Twitch preview quality"; help: "Every Twitch video has 200 preview frames, so long broadcasts show fewer moments. Low loads the whole timeline in one download of about 250 KB."; kind: 0; options: ["Low · loads fastest", "High · 220×124"]; action: ""; checked: false; current-index <=> AppState.playback-twitch-preview-quality; selected(index) => { AppState.playback-setting-changed(9, index); } }
                 }
                 engine := SettingSection { title: "Video engine"; help: "libmpv decodes and renders into the app’s OpenGL surface.";
-                    SettingRow { first: true; label: "Hardware decoding"; help: "Sets mpv’s hwdec. Auto-safe picks a backend known to work."; kind: 0; options: ["auto-safe", "vaapi", "nvdec", "vulkan", "no"]; action: ""; checked: false; }
-                    SettingRow { label: "Stream buffer"; help: "How much video mpv reads ahead. Larger buffers help with bad connections."; kind: 0; options: ["Normal · 150 MB", "Small · 50 MB", "Large · 500 MB"]; action: ""; checked: false; }
-                    SettingRow { label: "Load my mpv.conf"; help: "Apply your own mpv configuration on top of these settings."; kind: 1; options: []; action: ""; checked: false; }
-                    SettingRow { label: "Extra mpv options"; help: "Set on the player at startup, as key=value pairs."; kind: 2; options: []; action: ""; checked: false; }
-                    SettingRow { label: "mpv log level"; help: "What libmpv writes to the app log."; kind: 0; options: ["Warnings", "Errors", "Info", "Debug"]; action: ""; checked: false; }
+                    SettingRow { first: true; label: "Hardware decoding"; help: "Sets mpv’s hwdec. Auto-safe picks a backend known to work."; kind: 4; }
+                    SettingRow { label: "Stream buffer"; help: "How much video mpv reads ahead. Larger buffers help with bad connections."; kind: 4; }
+                    SettingRow { label: "Load my mpv.conf"; help: "Apply your own mpv configuration on top of these settings."; kind: 4; }
+                    SettingRow { label: "Extra mpv options"; help: "Set on the player at startup, as key=value pairs."; kind: 4; }
+                    SettingRow { label: "mpv log level"; help: "What libmpv writes to the app log."; kind: 4; }
                 }
                 interface := SettingSection { title: "Interface"; help: "How the window looks and behaves.";
-                    SettingRow { first: true; label: "Interface scale"; help: "Overrides the display’s scale factor."; kind: 0; options: ["Follow system", "100%", "125%", "150%", "200%"]; action: ""; checked: false; }
-                    SettingRow { label: "Hide player controls after"; help: "Time without mouse movement before the controls fade."; kind: 0; options: ["3 seconds", "2 seconds", "5 seconds", "Never"]; action: ""; checked: false; }
+                    SettingRow { first: true; label: "Interface scale"; help: "Overrides the display’s scale factor."; kind: 4; }
+                    SettingRow { label: "Hide player controls after"; help: "Time without mouse movement before the controls fade."; kind: 4; }
                 }
                 watch := SettingSection { title: "Watch status"; help: "How videos get marked as watched.";
-                    SettingRow { first: true; label: "Mark as watched after"; help: "How much of a video you need to see before it counts."; kind: 0; options: ["90%", "50%", "75%", "The end"]; action: ""; checked: false; }
-                    SettingRow { label: "Sync progress to YouTube"; help: "Report playback to your YouTube history so other devices stay in step."; kind: 1; options: []; action: ""; checked: true; }
-                    SettingRow { label: "Hide watched videos"; help: "Leave watched videos out of Home and Subscriptions."; kind: 1; options: []; action: ""; checked: false; }
+                    SettingRow { first: true; label: "Mark as watched after"; help: "How much of a video you need to see before it counts."; kind: 4; }
+                    SettingRow { label: "Sync progress to YouTube"; help: "Report playback to your YouTube history so other devices stay in step."; kind: 4; }
+                    SettingRow { label: "Hide watched videos"; help: "Leave watched videos out of Home and Subscriptions."; kind: 4; }
                 }
                 feed := SettingSection { title: "Feed"; help: "What shows up in Home and Subscriptions.";
                     SettingRow { first: true; label: "Hide Shorts"; help: "Hide Shorts in feeds. History keeps them in collapsed daily sections."; kind: 1; options: []; action: ""; checked <=> AppState.hide-shorts; toggled(value) => { AppState.hide-shorts-changed(value); } }
-                    SettingRow { label: "Hide live streams and premieres"; help: "Only show videos that are ready to watch."; kind: 1; options: []; action: ""; checked: false; }
+                    SettingRow { label: "Hide live streams and premieres"; help: "Only show videos that are ready to watch."; kind: 4; }
                 }
                 bookmarks := VerticalLayout { spacing: 14px;
                     Text { text: "Bookmarks"; color: Theme.text; font-size: 15px; font-weight: 600; }
@@ -148,12 +146,12 @@ export component SettingsPage inherits Rectangle {
                     twitch-row := SettingRow { first: true; label: "Show Twitch"; help: "Add a Twitch page to the navigation."; kind: 1; options: []; action: ""; checked <=> AppState.twitch-enabled; toggled(value) => { AppState.set-twitch-enabled(value); } }
                 }
                 account := SettingSection { title: "Account"; help: "Your YouTube session is borrowed from a browser profile.";
-                    SettingRow { first: true; label: "Browser profile"; help: AppState.account-label == "" ? "Not connected" : AppState.account-label; kind: 3; options: ["Change browser"]; action: "Change browser"; checked: false; activated => { AppState.settings-open = false; AppState.setup-open = true; AppState.error = ""; AppState.scan-profiles(); } }
-                    SettingRow { label: "Refresh on launch"; help: "Reload your feed and history each time the app opens."; kind: 1; options: []; action: ""; checked: true; }
+                    SettingRow { first: true; label: "Browser profile"; help: AppState.account-label == "" ? "Not connected" : AppState.account-label; kind: 3; options: ["Change browser"]; action: "Change browser"; checked: false; activated => { AppState.change-browser(); } }
+                    SettingRow { label: "Refresh on launch"; help: "Reload your feed and history each time the app opens."; kind: 4; }
                 }
                 storage := SettingSection { title: "Storage"; help: "Data kept on this computer.";
-                    SettingRow { first: true; label: "Thumbnail cache"; help: "Saved images that make pages load faster."; kind: 3; options: ["Clear cache"]; action: "Clear cache"; checked: false; }
-                    SettingRow { label: "Watch progress"; help: "Local positions for resuming videos."; kind: 3; options: ["Clear progress"]; action: "Clear progress"; checked: false; }
+                    SettingRow { first: true; label: "Thumbnail cache"; help: "Saved images that make pages load faster."; kind: 4; }
+                    SettingRow { label: "Watch progress"; help: "Local positions for resuming videos."; kind: 4; }
                     data-folder-row := SettingRow { label: "App data folder"; help: "Config, history cache, and logs."; kind: 3; options: ["Open folder"]; action: "Open folder"; checked: false; activated => { root.open-data-folder(); } }
                 }
                 tools := VerticalLayout {

@@ -30,14 +30,20 @@ fn markdown(text: &str) -> String {
                 chars.next();
             }
             let token = &text[start..end];
+            let trimmed = token.trim_end_matches(':');
+            let trailing = &token[trimmed.len()..];
             let boundary = |c: char| c.is_alphanumeric() || matches!(c, '_' | ':' | '/' | '.');
             if !previous.is_some_and(boundary)
                 && !chars
                     .peek()
                     .is_some_and(|(_, c)| c.is_alphanumeric() || *c == '_')
-                && let Some(time) = seconds(token)
+                && let Some(time) = seconds(trimmed)
             {
-                result.push_str(&format!("[{token}](comment-time:{time})"));
+                result.push_str(&format!("[{trimmed}](comment-time:{time})"));
+                for c in trailing.chars() {
+                    result.push('\\');
+                    result.push(c);
+                }
             } else {
                 result.push_str(token);
             }
@@ -89,6 +95,15 @@ mod tests {
         ] {
             assert!(!markdown(text).contains("comment-time:"), "{text}");
         }
+    }
+
+    #[test]
+    fn links_timestamps_followed_by_colon() {
+        assert_eq!(
+            markdown("1:23: Interview\n1:02:03: Intro"),
+            "[1:23](comment-time:83)\\: Interview  \n[1:02:03](comment-time:3723)\\: Intro"
+        );
+        assert!(!markdown("1:23:abc").contains("comment-time:"));
     }
 
     #[test]

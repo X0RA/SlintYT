@@ -236,10 +236,7 @@ async fn fetch_account_profile(
     let profile = account_profile_from_response(&serde_json::from_str::<Value>(&raw).ok()?)?;
     // Populate the existing shared disk image cache even before the menu opens.
     if !profile.avatar.is_empty() {
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .ok()?;
+        let http = thumbnail_client().ok()?;
         let _ = youtube::download_thumbnail(&http, &profile.avatar).await;
     }
     Some(profile)
@@ -357,6 +354,7 @@ pub(super) fn wire(
         ui.set_comments_total("".into());
         ui.set_comments_error("".into());
         ui.set_comment_draft("".into());
+        ui.set_reply_id("".into());
         ui.set_player_channel("".into());
         ui.set_player_channel_avatar("".into());
         ui.set_player_channel_id("".into());
@@ -368,8 +366,11 @@ pub(super) fn wire(
         }
         let session = sessions.read().unwrap().clone();
         let (weak, data, id) = (weak.clone(), data.clone(), id.to_string());
+        let Some(session) = session else {
+            ui.set_details_loading(false);
+            return;
+        };
         rt.spawn(async move {
-            let Some(session) = session else { return };
             restore_comments(&session, &id, false, &weak, &data, generation).await;
             if let Some(cache) = &session.cache
                 && let Some(mut details) = cache.get::<CachedDetails>("details-v1", &id).await
@@ -535,7 +536,9 @@ pub(super) fn wire(
                         )));
                         ui.invoke_load_comments(false, false);
                     });
-                    let http = reqwest::Client::new();
+                    let Ok(http) = thumbnail_client() else {
+                        return;
+                    };
                     for (index, v) in thumbs.into_iter().take(18).enumerate() {
                         if let Ok(pixels) = youtube::download_thumbnail(&http, &v.thumbnail).await {
                             let id = next_id.clone();
@@ -597,8 +600,11 @@ pub(super) fn wire(
             )
         };
         let (weak, data, session) = (weak.clone(), data.clone(), sessions.read().unwrap().clone());
+        let Some(session) = session else {
+            ui.set_comments_loading(false);
+            return;
+        };
         rt.spawn(async move {
-            let Some(session) = session else { return };
             if !more {
                 restore_comments(&session, &id, newest, &weak, &data, generation).await;
             }
@@ -747,8 +753,11 @@ pub(super) fn wire(
             sessions.read().unwrap().clone(),
             id.to_string(),
         );
+        let Some(session) = session else {
+            ui.set_comments_loading(false);
+            return;
+        };
         rt.spawn(async move {
-            let Some(session) = session else { return };
             let raw = request(&session, "next", json!({"continuation":token}))
                 .await
                 .ok();
@@ -1005,18 +1014,9 @@ pub(super) fn wire(
             return;
         }
         let rows = ui.get_videos().iter().collect::<Vec<_>>();
-        let Some(row) = rows.get(index as usize) else {
+        let Some(action) = playlist_action(&rows, index as usize, destination) else {
             return;
         };
-        if row.set_id.is_empty() {
-            return;
-        }
-        let destination = if destination < 0 {
-            -1
-        } else {
-            destination.min(rows.len() as i32 - 1)
-        };
-        let action = playlist_action(&rows, index as usize, destination);
         let playlist = ui.get_current_playlist().to_string();
         ui.set_action_busy(true);
         let (weak, session, sender) = (
@@ -1130,8 +1130,13 @@ pub(super) fn wire(
             }
             .await;
             if result.is_ok() {
-                update_discussion(&weak, &data, generation, |app| {
-                    app.global::<AppState>().set_comment_draft("".into());
+                update_discussion(&weak, &data, generation, move |app| {
+                    let ui = app.global::<AppState>();
+                    if parent.is_empty() {
+                        ui.set_comment_draft("".into());
+                    } else if ui.get_reply_id() == parent {
+                        ui.set_reply_id("".into());
+                    }
                 });
             }
             toast(&weak, result, "Comment posted".into());
@@ -1146,10 +1151,7 @@ pub(super) fn wire(
                 h == "youtube.com" || h.ends_with(".youtube.com") || h == "youtu.be"
             });
             if youtube {
-                let video = url
-                    .query_pairs()
-                    .find(|(k, _)| k == "v")
-                    .map(|(_, v)| v.into_owned());
+                let video = linked_video_id(&url);
                 if video.as_deref() == Some(ui.get_player_video_id().as_str())
                     && let Some((_, time)) =
                         url.query_pairs().find(|(k, _)| k == "t" || k == "start")
@@ -1201,30 +1203,50 @@ pub(super) fn wire(
                 .status()
                 .await;
             if !result.is_ok_and(|s| s.success()) {
-                toast(
-                    &weak,
-                    Err("Could not open your browser.".into()),
-                    String::new(),
-                );
+                update(&weak, |app| {
+                    app.global::<AppState>()
+                        .set_toast("Could not open your browser.".into())
+                });
             }
         });
     });
 }
 
-fn playlist_action(rows: &[VideoData], index: usize, destination: i32) -> Value {
-    let row = &rows[index];
-    if destination < 0 {
-        return json!({"action":"ACTION_REMOVE_VIDEO","setVideoId":row.set_id.as_str(),"removedVideoId":row.id.as_str()});
+fn playlist_action(rows: &[VideoData], index: usize, destination: i32) -> Option<Value> {
+    let row = rows.get(index)?;
+    if row.set_id.is_empty() {
+        return None;
     }
-    let successor = destination as usize + usize::from(destination as usize > index);
+    if destination < 0 {
+        return Some(
+            json!({"action":"ACTION_REMOVE_VIDEO","setVideoId":row.set_id.as_str(),"removedVideoId":row.id.as_str()}),
+        );
+    }
+    let destination = (destination as usize).min(rows.len() - 1);
+    if destination == index {
+        return None;
+    }
+    let successor = destination + usize::from(destination > index);
     let mut action = json!({"action":"ACTION_MOVE_VIDEO_BEFORE","setVideoId":row.set_id.as_str()});
     if let Some(next) = rows.get(successor) {
         action["movedSetVideoIdSuccessor"] = json!(next.set_id.as_str());
     }
-    action
+    Some(action)
+}
+
+fn linked_video_id(url: &reqwest::Url) -> Option<String> {
+    if url.host_str() == Some("youtu.be") {
+        return Some(url.path_segments()?.next()?.to_owned()).filter(|id| !id.is_empty());
+    }
+    url.query_pairs()
+        .find(|(key, _)| key == "v")
+        .map(|(_, id)| id.into_owned())
 }
 
 fn timestamp(value: &str) -> Option<u64> {
+    if value.is_empty() {
+        return None;
+    }
     if let Ok(seconds) = value.parse::<u64>() {
         return Some(seconds);
     }
@@ -1434,23 +1456,34 @@ mod tests {
             set_id: format!("set-{id}").into(),
             ..Default::default()
         });
+        assert!(playlist_action(&rows, 0, 0).is_none());
+        assert!(playlist_action(&rows, 3, 4).is_none());
         assert_eq!(
-            playlist_action(&rows, 0, 2)["movedSetVideoIdSuccessor"],
+            playlist_action(&rows, 0, 2).unwrap()["movedSetVideoIdSuccessor"],
             "set-d"
         );
         assert_eq!(
-            playlist_action(&rows, 3, 0)["movedSetVideoIdSuccessor"],
+            playlist_action(&rows, 3, 0).unwrap()["movedSetVideoIdSuccessor"],
             "set-a"
         );
         assert!(
             playlist_action(&rows, 0, 3)
+                .unwrap()
                 .get("movedSetVideoIdSuccessor")
                 .is_none()
         );
-        assert_eq!(playlist_action(&rows, 0, -1)["removedVideoId"], "a");
+        assert_eq!(
+            playlist_action(&rows, 0, -1).unwrap()["removedVideoId"],
+            "a"
+        );
     }
     #[test]
     fn description_timestamps_accept_seconds_and_youtube_units() {
+        assert_eq!(
+            linked_video_id(&reqwest::Url::parse("https://youtu.be/123?t=1m").unwrap()).as_deref(),
+            Some("123")
+        );
+        assert_eq!(timestamp(""), None);
         assert_eq!(timestamp("125"), Some(125));
         assert_eq!(timestamp("1h2m3s"), Some(3723));
         assert_eq!(timestamp("2m5"), Some(125));

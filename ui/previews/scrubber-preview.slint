@@ -4,15 +4,16 @@ export { AppState, BrowserProfile, VideoData, FeedSection, CommentData, Breadcru
 export component AppWindow inherits Window {
     title: "Scrubber preview";
     width: 560px; height: 220px; background: #000000;
+    private property <bool> dragging: false;
     private property <float> position: 250;
     private property <float> volume: 37;
     private property <float> hover: -1;
     VerticalLayout { padding: 24px; spacing: 18px;
-        bar := Scrubber { label: "Position"; maximum: 698; value: root.position; buffered: 400; changed(v) => { root.position = v; } released(v) => { root.position = v; } hovered(v) => { root.hover = v; } hover-left => { root.hover = -1; } }
+        bar := Scrubber { label: "Position"; maximum: 698; value: root.position; buffered: 400; changed(v) => { root.dragging = true; } cancelled => { root.dragging = false; } released(v) => { root.dragging = false; root.position = v; } hovered(v) => { root.hover = v; } hover-left => { root.hover = -1; } }
         Scrubber { label: "Empty"; maximum: 0; value: 0; }
         HorizontalLayout { alignment: start;
             Scrubber { width: 73px; label: "Volume"; maximum: 100; thickness: 3px; fill: white; knob-always: false; value: root.volume; changed(v) => { root.volume = v; } }
         }
-        Text { text: "Position " + round(root.position) + "s · volume " + round(root.volume) + (root.hover < 0 ? " · not hovering" : " · hovering " + round(root.hover) + "s"); color: white; }
+        Text { text: (root.dragging ? "Dragging · " : "Position ") + round(root.position) + "s · volume " + round(root.volume) + (root.hover < 0 ? " · not hovering" : " · hovering " + round(root.hover) + "s"); color: white; }
     }
 }

@@ -303,6 +303,7 @@ export global AppState {
     in-out property <string> comments-total;
     in-out property <string> comments-error;
     in-out property <bool> comments-newest: false;
+    in-out property <string> reply-id;
     in-out property <string> comment-draft;
     in-out property <int> player-detail-tab: 0;
     in-out property <float> player-speed: 1;
@@ -326,6 +327,7 @@ export global AppState {
     in-out property <float> player-volume: 70;
     in-out property <[string]> player-qualities;
     in-out property <[string]> player-quality-details;
+    in-out property <[bool]> player-quality-available;
     in-out property <int> player-quality-index: 0;
     // Actual decoded stream, independent of the automatic/manual selection mode.
     in-out property <string> player-current-quality;
@@ -367,6 +369,7 @@ export global AppState {
     callback save-video(string);
     callback edit-playlist(int, int);
     callback play-playlist();
+    callback playlist-page-finished(bool);
     callback play-playlist-entry(int);
     callback player-next();
     callback player-breadcrumb(int);

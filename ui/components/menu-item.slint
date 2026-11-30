@@ -2,6 +2,9 @@ import { Theme } from "../theme.slint";
 import { Icon } from "icon.slint";
 // One row of a popover menu: label, optional detail line, and a tick for the current choice.
 export component MenuItem inherits Rectangle {
+    in property <bool> enabled: true;
+    opacity: root.enabled ? 1 : 0.5;
+    accessible-enabled: root.enabled;
     in property <string> text;
     in property <string> detail;
     in property <string> icon;
@@ -14,7 +17,7 @@ export component MenuItem inherits Rectangle {
     accessible-role: button;
     accessible-label: root.text;
     accessible-checked: root.checked;
-    accessible-action-default => { root.clicked(); }
+    accessible-action-default => { if root.enabled { root.clicked(); } }
     HorizontalLayout {
         padding-left: 12px; padding-right: 12px; padding-top: 6px; padding-bottom: 6px; spacing: 10px;
         cross-axis-alignment: center;
@@ -27,7 +30,7 @@ export component MenuItem inherits Rectangle {
         if root.checked : Icon { name: "check"; width: 16px; height: 16px; tint: Theme.text; }
         if root.trailing-chevron : Icon { name: "chevron"; width: 16px; height: 16px; tint: #71717a; }
     }
-    touch := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+    touch := TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => { root.clicked(); } }
 }
 
 // Popover surface shared by the menus.

@@ -24,7 +24,8 @@ export component VideoRow inherits Rectangle {
         pointer-event(event) => {
             if event.kind == PointerEventKind.down { root.drag-start = self.mouse-y; root.handle-hit = !root.narrow && self.mouse-x < 28px; }
             if event.kind == PointerEventKind.up && root.handle-hit && root.video.set-id != "" && abs(self.mouse-y - root.drag-start) > root.height / 2 {
-                AppState.edit-playlist(root.position - 1, min(AppState.videos.length - 1, max(0, root.position - 1 + round((self.mouse-y - root.drag-start) / root.height))));
+                let destination = min(AppState.videos.length - 1, max(0, root.position - 1 + round((self.mouse-y - root.drag-start) / root.height)));
+                if destination != root.position - 1 { AppState.edit-playlist(root.position - 1, destination); }
             }
         }
         clicked => { if !root.handle-hit { root.play-video(root.video.id, root.video.title); } }

@@ -6,9 +6,13 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    fs,
+    fs::{self, OpenOptions},
+    io::Write,
     path::{Path, PathBuf},
-    sync::{LazyLock, Mutex},
+    sync::{
+        LazyLock, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 /// Videos only watched, and not bookmarked, are forgotten oldest first past this.
@@ -220,6 +224,18 @@ impl Library {
         true
     }
 
+    /// Restores a follow entry after a failed save rollback.
+    pub fn restore_follow(&mut self, login: &str, previous: Option<Follow>) {
+        match previous {
+            Some(follow) if valid_login(&follow.login) => {
+                self.follows.insert(follow.login.clone(), follow);
+            }
+            _ => {
+                self.follows.remove(login);
+            }
+        }
+    }
+
     pub fn following(&self, login: &str) -> bool {
         self.follows.contains_key(login)
     }
@@ -280,24 +296,30 @@ impl Library {
         let Some(path) = &self.path else {
             return Ok(());
         };
+        let videos = self
+            .videos
+            .iter()
+            .filter(|(_, e)| e.bookmarked_at.is_some() || e.watched_at > 0)
+            .map(|(id, e)| (id.clone(), e.clone()))
+            .collect();
         write(
             path,
             &Saved {
-                videos: self.videos.clone(),
+                videos,
                 follows: self.follows.clone(),
                 searches: self.searches.clone(),
             },
         )
     }
 
-    /// Drops videos that were only looked up, then the oldest watched ones.
+    /// Drops the oldest watched videos past the cap. Unwatched in-memory entries
+    /// stay until recorded or dropped on reload so playback isn't forgotten before
+    /// its first progress tick.
     fn prune(&mut self) {
-        self.videos
-            .retain(|_, e| e.bookmarked_at.is_some() || e.watched_at > 0);
         let mut watched: Vec<_> = self
             .videos
             .iter()
-            .filter(|(_, e)| e.bookmarked_at.is_none())
+            .filter(|(_, e)| e.bookmarked_at.is_none() && e.watched_at > 0)
             .map(|(id, e)| (e.watched_at, id.clone()))
             .collect();
         if watched.len() > WATCHED_LIMIT {
@@ -323,13 +345,33 @@ pub fn new_videos(ids: &[u64], seen: Option<u64>) -> usize {
 }
 
 fn write(path: &Path, saved: &Saved) -> Result<()> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).context("Could not create the SlintYT config folder.")?;
     }
-    let temporary = path.with_extension("json.tmp");
-    fs::write(&temporary, serde_json::to_vec(saved)?)
+    let bytes = serde_json::to_vec(saved)?;
+    let stem = path
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .unwrap_or("twitch");
+    let pid = std::process::id();
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temporary = path.with_file_name(format!("{stem}.{pid}.{seq}.json.tmp"));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
         .context("Could not save your Twitch library.")?;
-    fs::rename(temporary, path).context("Could not save your Twitch library.")?;
+    if let Err(err) = file.write_all(&bytes) {
+        drop(file);
+        let _ = fs::remove_file(&temporary);
+        return Err(err).context("Could not save your Twitch library.");
+    }
+    drop(file);
+    if let Err(err) = fs::rename(&temporary, path) {
+        let _ = fs::remove_file(&temporary);
+        return Err(err).context("Could not save your Twitch library.");
+    }
     Ok(())
 }
 
@@ -465,6 +507,37 @@ mod tests {
         assert_eq!(new_videos(&ids, Some(100)), 2);
         assert_eq!(new_videos(&ids, Some(105)), 0);
         assert_eq!(new_videos(&ids, None), 0);
+    }
+
+    #[test]
+    fn remembered_video_survives_save_before_first_progress_write() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("twitch-library.json");
+        let mut library = Library::load(path.clone());
+        library.remember(video("42", 600));
+        // An unrelated save before the first progress tick must not drop the in-memory entry.
+        library.save().unwrap();
+        assert!(library.known("42"));
+        assert!(!Library::load(path.clone()).known("42"));
+        assert!(library.record("twitch:42", 30., 600., 100));
+        library.save().unwrap();
+        let reloaded = Library::load(path);
+        assert_eq!(reloaded.resume("42"), Some(30.));
+    }
+
+    #[test]
+    fn restore_follow_preserves_followed_at_and_seen() {
+        let mut library = Library::default();
+        assert!(library.toggle_follow(follow("runner"), 42));
+        assert!(library.mark_seen("runner", 9001));
+        let previous = library.follow("runner").cloned();
+        assert!(!library.toggle_follow(follow("runner"), 99));
+        assert!(!library.following("runner"));
+        library.restore_follow("runner", previous);
+        let restored = library.follow("runner").unwrap();
+        assert_eq!((restored.followed_at, restored.seen), (42, Some(9001)));
+        library.restore_follow("runner", None);
+        assert!(!library.following("runner"));
     }
 
     #[test]

@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::browser::Selection;
 
 static SETTINGS_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountProfile {
@@ -210,20 +211,33 @@ impl Store {
     fn write(&self, settings: &Settings) -> Result<()> {
         fs::create_dir_all(&self.root).context("Could not create the SlintYT config folder.")?;
         let mut options = OpenOptions::new();
-        options.write(true).create(true).truncate(true);
+        options.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let temporary = self.root.join("settings.json.tmp");
+        let n = TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let temporary = self
+            .root
+            .join(format!("settings.{}.{n}.json.tmp", std::process::id()));
         let mut file = options
             .open(&temporary)
             .context("Could not save the browser selection.")?;
-        file.write_all(&serde_json::to_vec_pretty(settings)?)?;
-        file.sync_all()?;
-        fs::rename(temporary, self.root.join("settings.json"))
-            .context("Could not finish saving the browser selection.")?;
+        let written = (|| -> Result<()> {
+            file.write_all(&serde_json::to_vec_pretty(settings)?)?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        drop(file);
+        if let Err(error) = written {
+            let _ = fs::remove_file(&temporary);
+            return Err(error);
+        }
+        if let Err(error) = fs::rename(&temporary, self.root.join("settings.json")) {
+            let _ = fs::remove_file(&temporary);
+            return Err(error).context("Could not finish saving the browser selection.");
+        }
         Ok(())
     }
 }

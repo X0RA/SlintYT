@@ -302,10 +302,11 @@ fn wire_landing(app: &AppWindow, task: Task, channels: Task) {
         let now = crate::history::now();
         let result = {
             let mut library = library::shared();
-            let following = library.toggle_follow(follow.clone(), now);
+            let previous = library.follow(&login).cloned();
+            let following = library.toggle_follow(follow, now);
             let saved = library.save();
             if saved.is_err() {
-                library.toggle_follow(follow, now);
+                library.restore_follow(&login, previous);
             }
             saved.map(|()| following)
         };
@@ -487,6 +488,12 @@ fn wire_library(app: &AppWindow) {
             f64::from(ui.get_player_position())
         };
         let id = ui.get_player_video_id();
+        let bare = id.strip_prefix("twitch:").unwrap_or(&id);
+        if !library::shared().known(bare) {
+            let title = ui.get_player_title();
+            let channel = ui.get_player_channel();
+            remember(bare, &title, &channel);
+        }
         let mut library = library::shared();
         if library.record(&id, position, length, crate::history::now()) {
             // A failed write is retried on the next tick.
@@ -809,10 +816,13 @@ async fn video_avatars(client: &Arc<Client>, page: &mut api::SearchPage) {
         .filter(|video| video.avatar.is_empty() && !video.channel.is_empty())
         .map(|video| video.channel.to_lowercase())
         .collect();
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(4));
     let mut requests = tokio::task::JoinSet::new();
     for login in logins {
         let client = client.clone();
+        let semaphore = semaphore.clone();
         requests.spawn(async move {
+            let _permit = semaphore.acquire_owned().await.ok()?;
             let page = client.search(SearchMode::User, &login, None).await.ok()?;
             let picture = page
                 .results

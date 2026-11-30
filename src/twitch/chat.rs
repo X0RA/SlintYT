@@ -3,11 +3,21 @@ use super::*;
 use std::collections::HashSet;
 
 pub const WINDOW: u64 = 120;
+
+fn null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Comment {
     pub id: String,
     pub content_offset_seconds: f64,
+    #[serde(default, deserialize_with = "null_default")]
     pub created_at: String,
     pub commenter: Option<Commenter>,
     pub message: Message,
@@ -15,51 +25,61 @@ pub struct Comment {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Commenter {
+    #[serde(default, deserialize_with = "null_default")]
     pub display_name: String,
+    #[serde(default, deserialize_with = "null_default")]
     pub login: String,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Message {
+    #[serde(default, deserialize_with = "null_default")]
     pub fragments: Vec<Fragment>,
     #[serde(default)]
     pub user_color: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub user_badges: Vec<Badge>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Fragment {
+    #[serde(default)]
     pub text: Option<String>,
+    #[serde(default)]
     pub emote: Option<Emote>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Emote {
-    #[serde(rename = "emoteID")]
+    #[serde(rename = "emoteID", default, deserialize_with = "null_default")]
     pub id: String,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Badge {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub image_url: String,
-    #[serde(rename = "setID")]
+    #[serde(rename = "setID", default, deserialize_with = "null_default")]
     pub set_id: String,
+    #[serde(default, deserialize_with = "null_default")]
     pub version: String,
 }
 #[derive(Deserialize)]
 struct Edge {
+    #[serde(default, deserialize_with = "null_default")]
     cursor: String,
     node: Comment,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Page {
+    #[serde(default, deserialize_with = "null_default")]
     edges: Vec<Edge>,
+    #[serde(default, deserialize_with = "null_default")]
     page_info: PageInfo,
 }
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PageInfo {
+    #[serde(default, deserialize_with = "null_default")]
     has_next_page: bool,
 }
 
@@ -110,7 +130,9 @@ impl Client {
                 }
             }
         }
-        if let Some(cache) = cache {
+        if let Some(cache) = cache
+            && !badges.is_empty()
+        {
             cache.put("badges-v1", video, &badges, crate::cache::DAY);
         }
         Ok(badges)
@@ -132,16 +154,16 @@ impl Client {
         {
             return Ok(rows);
         }
-        let badges = tokio::time::timeout(Duration::from_secs(5), self.chat_badges(video))
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or_default();
+        let (badges, badges_ok) =
+            match tokio::time::timeout(Duration::from_secs(5), self.chat_badges(video)).await {
+                Ok(Ok(badges)) => (badges, true),
+                _ => (BTreeMap::new(), false),
+            };
         let mut variables = json!({"videoID":video,"contentOffsetSeconds":start});
         let mut cursors = HashSet::new();
         let mut ids = HashSet::new();
         let mut rows = Vec::new();
-        loop {
+        let reached_end = loop {
             let mut attempt = 0;
             let page = loop {
                 let result = match self
@@ -167,6 +189,7 @@ impl Client {
             let cursor = page.edges.last().map(|e| e.cursor.clone());
             for edge in page.edges {
                 let mut row = edge.node;
+                row.message.user_badges.retain(|b| !b.set_id.is_empty());
                 for badge in &mut row.message.user_badges {
                     badge.image_url = badges
                         .get(&format!("{}:{}", badge.set_id, badge.version))
@@ -188,7 +211,7 @@ impl Client {
             });
             progress(&rows);
             if reached_end || !page.page_info.has_next_page {
-                break;
+                break reached_end;
             }
             let cursor = cursor
                 .filter(|s| !s.is_empty())
@@ -197,14 +220,17 @@ impl Client {
                 bail!("Twitch chat pagination stopped advancing. Please retry.");
             }
             variables = json!({"videoID":video,"cursor":cursor});
-        }
+        };
         rows.sort_by(|a, b| {
             a.content_offset_seconds
                 .total_cmp(&b.content_offset_seconds)
                 .then(a.id.cmp(&b.id))
         });
-        if let Some(cache) = cache {
-            cache.put("windows-v2", &key, &rows, 60 * 60);
+        if let Some(cache) = cache
+            && badges_ok
+        {
+            let ttl = if reached_end { 60 * 60 } else { 2 * 60 };
+            cache.put("windows-v2", &key, &rows, ttl);
         }
         Ok(rows)
     }
@@ -244,5 +270,45 @@ mod tests {
         let row: Comment = serde_json::from_value(json!({"id":"x","contentOffsetSeconds":12,"createdAt":"2026-11-08T00:00:12Z","commenter":null,"message":{"fragments":[{"text":"Kappa","emote":{"emoteID":"25"}}],"userColor":null,"userBadges":[{"setID":"moderator","version":"1"}]}})).unwrap();
         assert!(row.commenter.is_none());
         assert_eq!(row.message.fragments[0].emote.as_ref().unwrap().id, "25");
+    }
+
+    #[test]
+    fn tolerates_null_optional_fields_in_chat_pages() {
+        let page = parse(json!({
+            "video": {
+                "comments": {
+                    "edges": [{
+                        "cursor": null,
+                        "node": {
+                            "id": "n1",
+                            "contentOffsetSeconds": 5.0,
+                            "createdAt": null,
+                            "commenter": {"displayName": null, "login": null},
+                            "message": {
+                                "fragments": null,
+                                "userColor": null,
+                                "userBadges": null
+                            }
+                        }
+                    }, {
+                        "cursor": "c2",
+                        "node": {
+                            "id": "n2",
+                            "contentOffsetSeconds": 6.0,
+                            "message": {
+                                "fragments": [{"text": "hi", "emote": {"emoteID": null}}],
+                                "userBadges": [{"setID": "sub", "version": null}]
+                            }
+                        }
+                    }],
+                    "pageInfo": null
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(page.edges.len(), 2);
+        assert!(page.edges[0].node.message.user_badges.is_empty());
+        assert_eq!(page.edges[1].node.message.user_badges[0].version, "");
+        assert!(!page.page_info.has_next_page);
     }
 }

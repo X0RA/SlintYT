@@ -33,6 +33,7 @@ const RESPONSE_LIMIT: usize = 4 * 1024 * 1024;
 const CHECK_INTERVAL: u64 = 10 * 60;
 const SEARCH_TTL: u64 = 15 * 60;
 const UNAVAILABLE: &str = "Twitch search is unavailable right now. Its API changed and no updated query list is published yet.";
+static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SearchMode {
@@ -346,8 +347,9 @@ impl Client {
         self.ensure(&mut guard).await?;
         let operations = guard.as_mut().context("Twitch's query list is missing.")?;
         if now().saturating_sub(operations.checked_at) >= CHECK_INTERVAL {
+            let downloaded = self.download(operations.etag.as_deref()).await?;
             operations.checked_at = now();
-            if let Some((etag, hashes)) = self.download(operations.etag.as_deref()).await? {
+            if let Some((etag, hashes)) = downloaded {
                 operations.etag = etag;
                 operations.hashes = hashes;
             }
@@ -401,10 +403,14 @@ fn save(path: &Path, operations: &Operations) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).context("Could not create the SlintYT config folder.")?;
     }
-    let temporary = path.with_extension("json.tmp");
+    let n = TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temporary = path.with_extension(format!("json.{}.{n}.tmp", std::process::id()));
     fs::write(&temporary, serde_json::to_vec(operations)?)
         .context("Could not save Twitch's query list.")?;
-    fs::rename(temporary, path).context("Could not save Twitch's query list.")?;
+    if let Err(error) = fs::rename(&temporary, path) {
+        let _ = fs::remove_file(&temporary);
+        return Err(error).context("Could not save Twitch's query list.");
+    }
     Ok(())
 }
 
@@ -545,11 +551,19 @@ pub fn matches_filter(result: &SearchResult, filter: &str) -> bool {
         .all(|word| haystack.contains(word))
 }
 
+fn expand_thumbnail(template: &str) -> String {
+    template
+        .replace("%{width}", "320")
+        .replace("%{height}", "180")
+        .replace("{width}", "320")
+        .replace("{height}", "180")
+}
+
 fn video_result(item: &Value) -> Option<SearchResult> {
     let id = item["id"].as_str().filter(|id| !id.is_empty())?;
     let picture = item["templatePreviewThumbnailURL"]
         .as_str()
-        .map(|url| url.replace("{width}", "320").replace("{height}", "180"))
+        .map(expand_thumbnail)
         .or_else(|| item["previewThumbnailURL"].as_str().map(str::to_owned))
         .unwrap_or_default();
     let views = item["viewCount"].as_u64().unwrap_or(0);
@@ -672,7 +686,7 @@ fn compact(count: u64) -> String {
     };
     match count {
         0..1_000 => count.to_string(),
-        1_000..1_000_000 => scaled(1e3, "K"),
+        1_000..999_950 => scaled(1e3, "K"),
         _ => scaled(1e6, "M"),
     }
 }
@@ -863,9 +877,25 @@ mod tests {
     }
 
     #[test]
+    fn expands_thumbnail_templates() {
+        assert_eq!(
+            expand_thumbnail("https://static-cdn.jtvnw.net/t-%{width}x%{height}.jpg"),
+            "https://static-cdn.jtvnw.net/t-320x180.jpg"
+        );
+        assert_eq!(
+            expand_thumbnail("https://static-cdn.jtvnw.net/t-{width}x{height}.jpg"),
+            "https://static-cdn.jtvnw.net/t-320x180.jpg"
+        );
+    }
+
+    #[test]
     fn formats_numbers() {
         assert_eq!(compact(999), "999");
         assert_eq!(compact(1000), "1K");
+        assert_eq!(compact(999_949), "999.9K");
+        assert_eq!(compact(999_950), "1M");
+        assert_eq!(compact(999_999), "1M");
+        assert_eq!(compact(1_000_000), "1M");
         assert_eq!(compact(2_075_647), "2.1M");
         assert_eq!(clock(59), "0:59");
         assert_eq!(clock(3661), "1:01:01");

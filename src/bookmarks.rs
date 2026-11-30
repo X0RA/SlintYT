@@ -318,9 +318,7 @@ impl Bookmarks {
         }
         let page = parsed?;
         if !editable(&raw) {
-            bail!(
-                "This playlist is unavailable or cannot be edited by this account. Choose another playlist in Settings."
-            );
+            return Err(NonEditablePlaylist.into());
         }
         let visibility = playlist_visibility(&raw);
         Ok((raw, page.title, visibility))
@@ -428,13 +426,17 @@ impl Bookmarks {
         let library = self.library().await?;
         let mut matches = Vec::new();
         for item in library.into_iter().filter(|p| p.name == DEFAULT_NAME) {
-            // A failed exact-name lookup is not evidence that creation is needed.
-            let (_, title, visibility) = self.metadata(&item.id).await?;
-            matches.push(Choice {
-                id: item.id,
-                title,
-                visibility,
-            });
+            // A failed exact-name lookup is not evidence that creation is needed,
+            // but a saved playlist owned by another account is not a candidate.
+            match self.metadata(&item.id).await {
+                Ok((_, title, visibility)) => matches.push(Choice {
+                    id: item.id,
+                    title,
+                    visibility,
+                }),
+                Err(error) if error.is::<NonEditablePlaylist>() => continue,
+                Err(error) => return Err(error),
+            }
         }
         if !self.valid(generation) {
             bail!("Bookmark settings changed.");
@@ -765,6 +767,17 @@ impl std::fmt::Display for UnavailablePlaylist {
     }
 }
 impl std::error::Error for UnavailablePlaylist {}
+
+#[derive(Debug)]
+struct NonEditablePlaylist;
+impl std::fmt::Display for NonEditablePlaylist {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "This playlist is unavailable or cannot be edited by this account. Choose another playlist in Settings.",
+        )
+    }
+}
+impl std::error::Error for NonEditablePlaylist {}
 
 fn edit_actions(videos: &[Video], video: &str, adding: bool) -> Result<Vec<Value>> {
     let rows: Vec<_> = videos.iter().filter(|v| v.id == video).collect();

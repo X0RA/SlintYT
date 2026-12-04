@@ -410,17 +410,40 @@ impl Store {
         }
     }
 
+    /// Loads settings for a write operation. If `settings.json` exists but is
+    /// corrupt, backs it up once and starts from defaults so the user can recover
+    /// by choosing a browser again instead of being permanently locked out.
+    fn load_settings_for_save(&self) -> Result<Settings> {
+        match self.load_settings() {
+            Ok(settings) => Ok(settings),
+            Err(err) if err.chain().any(|cause| cause.is::<serde_json::Error>()) => {
+                let path = self.root.join("settings.json");
+                let backup = self.root.join("settings.json.corrupt");
+                if !backup.exists() {
+                    fs::copy(&path, &backup)
+                        .context("Could not back up the unreadable settings file.")?;
+                }
+                Ok(Settings::default())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     pub fn save(&self, browser: &Selection) -> Result<()> {
-        let _guard = SETTINGS_WRITE.lock().unwrap();
-        let mut settings = self.load_settings()?;
+        let _guard = SETTINGS_WRITE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut settings = self.load_settings_for_save()?;
         settings.remember(browser);
         self.write(&settings)
     }
 
     /// Updating display metadata must never change the active browser selection.
     pub fn save_account(&self, selection: &Selection, account: AccountProfile) -> Result<()> {
-        let _guard = SETTINGS_WRITE.lock().unwrap();
-        let mut settings = self.load_settings()?;
+        let _guard = SETTINGS_WRITE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut settings = self.load_settings_for_save()?;
         if let Some(profile) = settings
             .profiles
             .iter_mut()
@@ -434,8 +457,10 @@ impl Store {
 
     /// Remembers a pasted-cookie profile as current, with its optional name.
     pub fn save_named(&self, selection: &Selection, name: &str) -> Result<()> {
-        let _guard = SETTINGS_WRITE.lock().unwrap();
-        let mut settings = self.load_settings()?;
+        let _guard = SETTINGS_WRITE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut settings = self.load_settings_for_save()?;
         settings.remember(selection);
         if let Some(profile) = settings
             .profiles
@@ -449,8 +474,10 @@ impl Store {
 
     /// Forgets a saved profile. Returns whether it was the current one.
     pub fn remove_profile(&self, selection: &Selection) -> Result<bool> {
-        let _guard = SETTINGS_WRITE.lock().unwrap();
-        let mut settings = self.load_settings()?;
+        let _guard = SETTINGS_WRITE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut settings = self.load_settings_for_save()?;
         settings.profiles.retain(|p| &p.selection != selection);
         let current = settings.current_profile.as_ref() == Some(selection);
         if current {
@@ -463,8 +490,10 @@ impl Store {
     /// Swaps in new cookies for a saved profile, keeping its name, account
     /// and position, and makes it current.
     pub fn replace_selection(&self, old: &Selection, new: &Selection) -> Result<()> {
-        let _guard = SETTINGS_WRITE.lock().unwrap();
-        let mut settings = self.load_settings()?;
+        let _guard = SETTINGS_WRITE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut settings = self.load_settings_for_save()?;
         let profile = settings
             .profiles
             .iter_mut()
@@ -476,51 +505,65 @@ impl Store {
     }
 
     pub fn save_bookmarks_enabled(&self, enabled: bool) -> Result<()> {
-        let _guard = SETTINGS_WRITE.lock().unwrap();
-        let mut settings = self.load_settings()?;
+        let _guard = SETTINGS_WRITE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut settings = self.load_settings_for_save()?;
         settings.bookmarks_enabled = enabled;
         self.write(&settings)
     }
 
     pub fn save_twitch_enabled(&self, enabled: bool) -> Result<()> {
-        let _guard = SETTINGS_WRITE.lock().unwrap();
-        let mut settings = self.load_settings()?;
+        let _guard = SETTINGS_WRITE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut settings = self.load_settings_for_save()?;
         settings.twitch_enabled = enabled;
         self.write(&settings)
     }
 
     pub fn save_sponsorblock(&self, preferences: &SponsorBlockSettings) -> Result<()> {
-        let _guard = SETTINGS_WRITE.lock().unwrap();
-        let mut settings = self.load_settings()?;
+        let _guard = SETTINGS_WRITE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut settings = self.load_settings_for_save()?;
         settings.sponsorblock = preferences.clone();
         self.write(&settings)
     }
 
     pub fn save_twitch_third_party_emotes(&self, enabled: bool) -> Result<()> {
-        let _guard = SETTINGS_WRITE.lock().unwrap();
-        let mut settings = self.load_settings()?;
+        let _guard = SETTINGS_WRITE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut settings = self.load_settings_for_save()?;
         settings.twitch_third_party_emotes = enabled;
         self.write(&settings)
     }
 
     pub fn save_show_shorts(&self, show: bool) -> Result<()> {
-        let _lock = SETTINGS_WRITE.lock().unwrap();
-        let mut settings = self.load_settings()?;
+        let _lock = SETTINGS_WRITE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut settings = self.load_settings_for_save()?;
         settings.show_shorts = show;
         self.write(&settings)
     }
 
     pub fn save_playback(&self, playback: &crate::playback_settings::Preferences) -> Result<()> {
-        let _guard = SETTINGS_WRITE.lock().unwrap();
-        let mut settings = self.load_settings()?;
+        let _guard = SETTINGS_WRITE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut settings = self.load_settings_for_save()?;
         settings.playback = playback.clone();
         settings.playback.normalize();
         self.write(&settings)
     }
 
     pub fn add_blocked_channel(&self, channel: BlockedChannel) -> Result<Vec<BlockedChannel>> {
-        let _guard = SETTINGS_WRITE.lock().unwrap();
-        let mut settings = self.load_settings()?;
+        let _guard = SETTINGS_WRITE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut settings = self.load_settings_for_save()?;
         if !channel.id.is_empty() && !settings.blocked_channels.iter().any(|c| c.id == channel.id) {
             settings.blocked_channels.push(channel);
             self.write(&settings)?;
@@ -529,17 +572,21 @@ impl Store {
     }
 
     pub fn remove_blocked_channel(&self, id: &str) -> Result<Vec<BlockedChannel>> {
-        let _guard = SETTINGS_WRITE.lock().unwrap();
-        let mut settings = self.load_settings()?;
+        let _guard = SETTINGS_WRITE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut settings = self.load_settings_for_save()?;
         settings.blocked_channels.retain(|c| c.id != id);
         self.write(&settings)?;
         Ok(settings.blocked_channels)
     }
 
     pub fn add_blocked_keyword(&self, keyword: &str) -> Result<Vec<String>> {
-        let _guard = SETTINGS_WRITE.lock().unwrap();
+        let _guard = SETTINGS_WRITE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let keyword = keyword.trim();
-        let mut settings = self.load_settings()?;
+        let mut settings = self.load_settings_for_save()?;
         if !keyword.is_empty()
             && !settings
                 .blocked_keywords
@@ -553,8 +600,10 @@ impl Store {
     }
 
     pub fn remove_blocked_keyword(&self, keyword: &str) -> Result<Vec<String>> {
-        let _guard = SETTINGS_WRITE.lock().unwrap();
-        let mut settings = self.load_settings()?;
+        let _guard = SETTINGS_WRITE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut settings = self.load_settings_for_save()?;
         settings
             .blocked_keywords
             .retain(|k| !k.eq_ignore_ascii_case(keyword));
@@ -565,8 +614,10 @@ impl Store {
     /// Reads, changes and saves the settings under the write lock, so
     /// concurrent saves of other fields are never lost.
     pub fn modify(&self, change: impl FnOnce(&mut Settings)) -> Result<()> {
-        let _guard = SETTINGS_WRITE.lock().unwrap();
-        let mut settings = self.load_settings()?;
+        let _guard = SETTINGS_WRITE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut settings = self.load_settings_for_save()?;
         change(&mut settings);
         settings.engine.normalize();
         settings.interface.normalize();

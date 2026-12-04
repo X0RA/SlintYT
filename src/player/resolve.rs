@@ -369,13 +369,19 @@ async fn extract(
     if !selection.sort.is_empty() {
         command.arg("--format-sort").arg(&selection.sort);
     }
+    if let Some(dirs) = directories::BaseDirs::new() {
+        command
+            .arg("--cache-dir")
+            .arg(dirs.cache_dir().join("slintyt").join("yt-dlp"));
+    } else {
+        command.arg("--no-cache-dir");
+    }
     let mut child = command
         .args([
             "--ignore-config",
             "--no-plugin-dirs",
             "--config-locations",
             "-",
-            "--no-cache-dir",
             "--no-playlist",
             "--skip-download",
             "--no-warnings",

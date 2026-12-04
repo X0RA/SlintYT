@@ -364,7 +364,7 @@ pub(super) fn wire(
         ui.set_player_channel_id("".into());
         ui.set_player_liked(false);
         ui.set_player_subscribed(false);
-        if id.starts_with("twitch:") {
+        if crate::player::resolve::is_twitch(&id) {
             ui.set_details_loading(false);
             return;
         }
@@ -1073,7 +1073,7 @@ pub(super) fn wire(
         let Some(app) = weak.upgrade() else { return };
         let ui = app.global::<AppState>();
         let video_id = ui.get_player_video_id().to_string();
-        if video_id.is_empty() || video_id.starts_with("twitch:") {
+        if video_id.is_empty() || crate::player::resolve::is_twitch(&video_id) {
             return;
         }
         let Some(session) = sessions.read().unwrap().clone() else {
@@ -1532,7 +1532,16 @@ pub(super) fn wire(
     state.on_copy_link(move |url| {
         if let Some(app) = weak.upgrade() {
             let ui = app.global::<AppState>();
-            let cleaned = url.replace("twitch.tv/videos/twitch:", "twitch.tv/videos/");
+            let cleaned =
+                if let Some(slug) = url.strip_prefix("https://www.twitch.tv/videos/twitch-clip:") {
+                    format!("https://clips.twitch.tv/{slug}")
+                } else if let Some(login) =
+                    url.strip_prefix("https://www.twitch.tv/videos/twitch-live:")
+                {
+                    format!("https://www.twitch.tv/{login}")
+                } else {
+                    url.replace("twitch.tv/videos/twitch:", "twitch.tv/videos/")
+                };
             ui.set_clipboard_text(cleaned.into());
             ui.set_clipboard_serial(ui.get_clipboard_serial() + 1);
             app.global::<AppState>().set_toast("Link copied".into());

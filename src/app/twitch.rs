@@ -682,8 +682,7 @@ fn wire_library(app: &AppWindow) {
         }
         let mut library = library::shared();
         if library.record(&id, position, length, crate::history::now()) {
-            // A failed write is retried on the next tick.
-            let _ = library.save();
+            library.save_in_background();
             drop(library);
             ui.set_twitch_library_epoch(ui.get_twitch_library_epoch() + 1);
         }

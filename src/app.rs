@@ -403,7 +403,7 @@ pub fn wire(
     ui.on_open_card_menu(move |video, x, y| {
         if let Some(app) = weak.upgrade() {
             let ui = app.global::<AppState>();
-            let is_twitch = video.id.starts_with("twitch:");
+            let is_twitch = crate::player::resolve::is_twitch(&video.id);
             ui.set_card_menu_video(video);
             ui.set_card_menu_x(x);
             ui.set_card_menu_y(y);
@@ -906,7 +906,6 @@ async fn worker(
         anyhow::Result<FeedPage>,
     );
     let mut active: Option<tokio::task::JoinHandle<LoadResult>> = None;
-    let mut initial_feed = true;
     let mut active_epoch = 0;
     let mut view_epoch = 0;
     let (idle_updates, mut watch_changes) = watch::channel(0_u64);
@@ -924,7 +923,6 @@ async fn worker(
                     if generation.load(Ordering::Relaxed) != epoch { continue; }
                     match result {
                         Ok(page) => {
-                            initial_feed = false;
                             let shown = feed.videos.len();
                             feed = page;
                             if let Some(session) = session.as_ref() { session.annotate(&mut feed.videos); }
@@ -1468,7 +1466,6 @@ async fn worker(
                         .cached_feed(&current_view)
                         .await
                         .unwrap_or_default();
-                    initial_feed = feed.pages == 0;
                     // With Refresh on launch off, the saved feed is shown as is.
                     cached_only = std::mem::take(&mut launching)
                         && feed.pages > 0
@@ -1551,9 +1548,7 @@ async fn worker(
             if saved_only {
                 continue;
             }
-            let (session, view, warm_images) =
-                (session.clone(), current_view.clone(), images.clone());
-            let warm = initial_feed;
+            let (session, view) = (session.clone(), current_view.clone());
             active_epoch = epoch;
             active = Some(tokio::spawn(async move {
                 let (refreshed, result) = youtube::recovery::retry_once(
@@ -1566,13 +1561,6 @@ async fn worker(
                     || async { session.recover().await.map_err(anyhow::Error::from) },
                 )
                 .await;
-                if warm && let Ok(feed) = &result {
-                    let _ = tokio::time::timeout(
-                        Duration::from_secs(3),
-                        warm_thumbnails(&feed.videos, warm_images),
-                    )
-                    .await;
-                }
                 (epoch, view, session, refreshed, result)
             }));
         } else {
@@ -1971,24 +1959,6 @@ pub(crate) fn thumbnail_image(pixels: &youtube::Pixels) -> slint::Image {
         pixels.height,
     );
     slint::Image::from_rgba8(pixels)
-}
-
-async fn warm_thumbnails(videos: &[Video], images: ThumbnailCache) {
-    let Ok(http) = thumbnail_client() else {
-        return;
-    };
-    let mut jobs = tokio::task::JoinSet::new();
-    for video in videos.iter().take(6) {
-        let (http, images, url) = (http.clone(), images.clone(), video.thumbnail.clone());
-        jobs.spawn(async move {
-            if images.get(&url).is_none()
-                && let Ok(pixels) = youtube::download_thumbnail(&http, &url).await
-            {
-                images.put(url, Arc::new(pixels));
-            }
-        });
-    }
-    while jobs.join_next().await.is_some() {}
 }
 
 pub(crate) fn initials(name: &str) -> String {

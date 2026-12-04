@@ -71,5 +71,6 @@ fn main() -> Result<(), slint::PlatformError> {
         });
         runtime.shutdown_background();
     }
+    twitch_library::flush();
     result
 }

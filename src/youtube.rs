@@ -1678,12 +1678,15 @@ pub async fn download_thumbnail(http: &reqwest::Client, url: &str) -> Result<Pix
         None
     };
     if let Some(bytes) = cached
-        && let Ok(pixels) = decode_thumbnail(&bytes)
+        && let Ok(Ok(pixels)) = tokio::task::spawn_blocking(move || decode_thumbnail(&bytes)).await
     {
         return Ok(pixels);
     }
     let bytes = thumbnail_bytes(http, &url).await?;
-    let pixels = decode_thumbnail(&bytes)?;
+    let decode_bytes = bytes.clone();
+    let pixels = tokio::task::spawn_blocking(move || decode_thumbnail(&decode_bytes))
+        .await
+        .context("Thumbnail decode task failed")??;
     if let Some(cache) = cache {
         cache.put_bytes("images-v1", url.as_str(), bytes, 30 * crate::cache::DAY);
     }
@@ -1691,9 +1694,13 @@ pub async fn download_thumbnail(http: &reqwest::Client, url: &str) -> Result<Pix
 }
 
 fn decode_thumbnail(bytes: &[u8]) -> Result<Pixels> {
-    let image = image::load_from_memory(bytes)?
-        .thumbnail(640, 360)
-        .into_rgba8();
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    reader.limits(limits);
+    let image = reader.decode()?.thumbnail(640, 360).into_rgba8();
     Ok(Pixels {
         width: image.width(),
         height: image.height(),

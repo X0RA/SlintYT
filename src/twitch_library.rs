@@ -101,13 +101,101 @@ fn key(id: &str) -> Option<&str> {
     (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())).then_some(id)
 }
 
+struct WriteJob {
+    path: PathBuf,
+    saved: Saved,
+    reply: Option<std::sync::mpsc::SyncSender<Result<()>>>,
+}
+
+enum WriterMsg {
+    Write(WriteJob),
+    Flush(std::sync::mpsc::SyncSender<()>),
+}
+
+static WRITER: std::sync::OnceLock<std::sync::mpsc::Sender<WriterMsg>> = std::sync::OnceLock::new();
+
+fn writer_tx() -> &'static std::sync::mpsc::Sender<WriterMsg> {
+    WRITER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<WriterMsg>();
+        let _ = std::thread::Builder::new()
+            .name("twitch-library-writer".into())
+            .spawn(move || {
+                let mut pending: Option<WriterMsg> = None;
+                loop {
+                    let msg = match pending.take() {
+                        Some(msg) => msg,
+                        None => match rx.recv() {
+                            Ok(msg) => msg,
+                            Err(_) => break,
+                        },
+                    };
+                    match msg {
+                        WriterMsg::Flush(done) => {
+                            let _ = done.send(());
+                        }
+                        WriterMsg::Write(mut job) => {
+                            // Coalesce consecutive background saves for the same path,
+                            // preserving FIFO order with synchronous saves, flushes, and other paths.
+                            if job.reply.is_none() {
+                                while let Ok(newer) = rx.try_recv() {
+                                    match newer {
+                                        WriterMsg::Write(next_job)
+                                            if next_job.reply.is_none()
+                                                && next_job.path == job.path =>
+                                        {
+                                            job = next_job;
+                                        }
+                                        other => {
+                                            pending = Some(other);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            let result = write(&job.path, &job.saved);
+                            if let Some(reply) = job.reply {
+                                let _ = reply.send(result);
+                            }
+                        }
+                    }
+                }
+            });
+        tx
+    })
+}
+
+/// Waits for any queued background saves to finish before process exit.
+pub fn flush() {
+    let Some(tx) = WRITER.get() else {
+        return;
+    };
+    let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+    if tx.send(WriterMsg::Flush(done_tx)).is_ok() {
+        let _ = done_rx.recv_timeout(std::time::Duration::from_secs(5));
+    }
+}
+
 impl Library {
-    /// A missing or unreadable file starts an empty library.
+    /// A missing or unreadable file starts an empty library. If an existing
+    /// file is corrupt, backs it up before starting fresh so data is not
+    /// silently lost on the next save.
     pub fn load(path: PathBuf) -> Self {
-        let saved = fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Saved>(&bytes).ok())
-            .unwrap_or_default();
+        let saved = match fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice::<Saved>(&bytes) {
+                Ok(saved) => saved,
+                Err(err) => {
+                    eprintln!("Twitch library at {} is unreadable: {err}", path.display());
+                    if !bytes.is_empty() {
+                        let backup = path.with_extension("corrupt.json");
+                        if !backup.exists() {
+                            let _ = fs::copy(&path, &backup);
+                        }
+                    }
+                    Saved::default()
+                }
+            },
+            Err(_) => Saved::default(),
+        };
         Self {
             path: Some(path),
             videos: saved
@@ -320,24 +408,53 @@ impl Library {
     }
 
     pub fn save(&mut self) -> Result<()> {
-        self.prune();
-        let Some(path) = &self.path else {
+        let Some((path, saved)) = self.snapshot_for_save() else {
             return Ok(());
         };
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        writer_tx()
+            .send(WriterMsg::Write(WriteJob {
+                path,
+                saved,
+                reply: Some(reply_tx),
+            }))
+            .map_err(|_| anyhow::anyhow!("Could not save your Twitch library."))?;
+        reply_rx
+            .recv()
+            .map_err(|_| anyhow::anyhow!("Could not save your Twitch library."))?
+    }
+
+    /// Queues a serialized write on the dedicated background writer thread so UI
+    /// timers never block on JSON serialization or `fsync`, while staying ordered
+    /// with synchronous `save()` calls.
+    pub fn save_in_background(&mut self) {
+        let Some((path, saved)) = self.snapshot_for_save() else {
+            return;
+        };
+        let _ = writer_tx().send(WriterMsg::Write(WriteJob {
+            path,
+            saved,
+            reply: None,
+        }));
+    }
+
+    fn snapshot_for_save(&mut self) -> Option<(PathBuf, Saved)> {
+        self.prune();
+        let path = self.path.clone()?;
         let videos = self
             .videos
             .iter()
             .filter(|(_, e)| e.bookmarked_at.is_some() || e.watched_at > 0)
             .map(|(id, e)| (id.clone(), e.clone()))
             .collect();
-        write(
+        Some((
             path,
-            &Saved {
+            Saved {
                 videos,
                 follows: self.follows.clone(),
                 searches: self.searches.clone(),
             },
-        )
+        ))
     }
 
     /// Drops the oldest watched videos past the cap. Unwatched in-memory entries
@@ -390,7 +507,7 @@ fn write(path: &Path, saved: &Saved) -> Result<()> {
         .create_new(true)
         .open(&temporary)
         .context("Could not save your Twitch library.")?;
-    if let Err(err) = file.write_all(&bytes) {
+    if let Err(err) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
         drop(file);
         let _ = fs::remove_file(&temporary);
         return Err(err).context("Could not save your Twitch library.");

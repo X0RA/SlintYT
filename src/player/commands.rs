@@ -627,7 +627,7 @@ pub fn start(
                                 Some((epoch, seconds, matches!(command, Command::SeekAndPlay(..))));
                             Ok(())
                         }
-                        _ if !events.as_ref().is_some_and(|(e, _, _)| *e == epoch) => Ok(()),
+                        _ if events.as_ref().is_none_or(|(e, _, _)| *e != epoch) => Ok(()),
                         Command::Tracking { tracking, .. } => {
                             let replacement =
                                 make_tracker(tracking, &weak, &current, epoch, &runtime, &tasks);

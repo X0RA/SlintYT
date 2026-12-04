@@ -593,9 +593,11 @@ impl Playback {
             queue.waiting_for_page = false;
         }
         self.sync_queue(app);
-        if entry.is_some_and(|index| {
-            index + 2 >= state.get_videos().row_count() || state.get_playlist_shuffle()
-        }) && state.get_has_more()
+        if state.get_view_kind() == 4
+            && entry.is_some_and(|index| {
+                index + 2 >= state.get_videos().row_count() || state.get_playlist_shuffle()
+            })
+            && state.get_has_more()
             && !state.get_busy()
             && !state.get_refreshing()
         {
@@ -760,7 +762,7 @@ impl Playback {
             self.preview.lock().unwrap().leave();
             Self::reset_preview(app);
         }
-        if start.position == 0. || twitch_live {
+        if start.new_video || start.position == 0. || twitch_live {
             state.set_player_duration(0.);
         }
         media_keys::refresh(app);
@@ -919,9 +921,9 @@ impl Playback {
                     );
                     return;
                 }
+                *owner.requested_position.lock().unwrap() = position;
                 match result {
                     Ok(media) => {
-                        *owner.requested_position.lock().unwrap() = position;
                         app.global::<AppState>().set_player_position(position);
                         let loaded = media.source().and_then(|source| {
                             playback_commands
@@ -1237,6 +1239,8 @@ pub fn install(app: &AppWindow, runtime: Handle) -> Arc<Playback> {
             engine.clone(),
             player.ready.clone(),
             player.inhibitor.clone(),
+            player.commands.clone(),
+            player.epoch.clone(),
         );
     }
     let state = app.global::<AppState>();
@@ -1467,8 +1471,35 @@ pub fn install(app: &AppWindow, runtime: Handle) -> Arc<Playback> {
         let Ok(index) = usize::try_from(index) else {
             return;
         };
-        owner.queue.lock().unwrap().remove(index);
+        let ui = app.global::<AppState>();
+        let was_playlist = ui.get_player_playlist_index() >= 0;
+        let (removed_active, next_entry, new_current) = {
+            let mut queue = owner.queue.lock().unwrap();
+            let was_active = queue.current == Some(index);
+            if queue.remove(index).is_none() {
+                return;
+            }
+            let next = if was_active {
+                queue.current.and_then(|i| queue.entries.get(i).cloned())
+            } else {
+                None
+            };
+            (was_active, next, queue.current)
+        };
+        if was_playlist {
+            ui.set_player_playlist_index(new_current.map_or(-1, |i| i as i32));
+        }
         owner.sync_queue(&app);
+        if removed_active {
+            if let Some(item) = next_entry {
+                owner.play(&app, item.id, item.title, new_current);
+                if !was_playlist {
+                    ui.set_player_playlist_index(-1);
+                }
+            } else {
+                ui.invoke_player_close();
+            }
+        }
     });
     let (weak, owner) = (app.as_weak(), player.clone());
     state.on_queue_reorder(move |from, to| {
@@ -1476,9 +1507,19 @@ pub fn install(app: &AppWindow, runtime: Handle) -> Arc<Playback> {
         let (Ok(from), Ok(to)) = (usize::try_from(from), usize::try_from(to)) else {
             return;
         };
-        if owner.queue.lock().unwrap().move_item(from, to) {
-            owner.sync_queue(&app);
+        let ui = app.global::<AppState>();
+        let was_playlist = ui.get_player_playlist_index() >= 0;
+        let new_current = {
+            let mut queue = owner.queue.lock().unwrap();
+            if !queue.move_item(from, to) {
+                return;
+            }
+            queue.current
+        };
+        if was_playlist {
+            ui.set_player_playlist_index(new_current.map_or(-1, |i| i as i32));
         }
+        owner.sync_queue(&app);
     });
     let (weak, owner) = (app.as_weak(), player.clone());
     state.on_queue_clear(move || {
@@ -1531,12 +1572,27 @@ pub fn install(app: &AppWindow, runtime: Handle) -> Arc<Playback> {
                 trail.truncate(target as usize + 1);
                 ui.set_breadcrumbs(ModelRc::new(VecModel::from(trail)));
                 ui.set_player_video_id(row.id.clone());
-                ui.set_player_playlist_index(row.playlist_index);
-                {
+                let valid_index = {
                     let mut queue = owner.queue.lock().unwrap();
-                    queue.current = usize::try_from(row.playlist_index).ok();
+                    let idx = usize::try_from(row.playlist_index).ok().filter(|&i| {
+                        queue
+                            .entries
+                            .get(i)
+                            .is_some_and(|e| e.id == row.id.as_str())
+                    });
+                    queue.current = idx;
                     queue.waiting_for_page = false;
-                }
+                    idx
+                };
+                let is_playlist_crumb = ui.get_view_kind() == 4
+                    && valid_index.is_some_and(|i| {
+                        ui.get_videos().row_data(i).is_some_and(|v| v.id == row.id)
+                    });
+                ui.set_player_playlist_index(if is_playlist_crumb {
+                    valid_index.map_or(-1, |i| i as i32)
+                } else {
+                    -1
+                });
                 owner.sync_queue(&app);
                 ui.set_scroll_reset(ui.get_scroll_reset() + 1);
                 owner.load(
@@ -1620,6 +1676,12 @@ pub fn install(app: &AppWindow, runtime: Handle) -> Arc<Playback> {
             let (id, title) = owner.current.lock().unwrap().clone();
             let state = app.global::<AppState>();
             let quality = owner.selected.lock().unwrap().clone();
+            let (position, restore) = if state.get_player_duration() == 0. {
+                let pos = *owner.requested_position.lock().unwrap();
+                (pos, pos == 0.)
+            } else {
+                (state.get_player_position(), false)
+            };
             owner.load(
                 &app,
                 id,
@@ -1628,10 +1690,10 @@ pub fn install(app: &AppWindow, runtime: Handle) -> Arc<Playback> {
                     new_video: false,
                     quality,
                     subtitle: selected_subtitle(&owner),
-                    position: state.get_player_position(),
+                    position,
                     paused: state.get_player_paused(),
                     refresh: true,
-                    restore: false,
+                    restore,
                     recovery: resolve::Mode::Normal,
                 },
             );
@@ -1825,6 +1887,8 @@ fn register_renderer(
     engine: Arc<Mpv>,
     ready: Arc<AtomicBool>,
     inhibitor: Arc<sleep_inhibitor::SleepInhibitor>,
+    commands: Option<std::sync::mpsc::Sender<Command>>,
+    epoch: Arc<AtomicU64>,
 ) {
     let weak = app.as_weak();
     let mut renderer: Option<render::Renderer> = None;
@@ -1856,7 +1920,7 @@ fn register_renderer(
                     return;
                 };
                 let state = app.global::<AppState>();
-                if !state.get_player_open() {
+                if !state.get_player_open() || !state.get_player_error().is_empty() {
                     return;
                 }
                 let scale = app.window().scale_factor();
@@ -1870,7 +1934,15 @@ fn register_renderer(
                 match renderer.render(width as u32, height as u32) {
                     Ok(Some(image)) => state.set_player_texture(image),
                     Ok(None) => {}
-                    Err(_) => fail(&app, "Could not render the video. Please retry."),
+                    Err(_) => {
+                        if state.get_player_error().is_empty() {
+                            let next = epoch.fetch_add(1, Ordering::AcqRel) + 1;
+                            if let Some(commands) = &commands {
+                                let _ = commands.send(Command::Stop(next));
+                            }
+                            fail(&app, "Could not render the video. Please retry.");
+                        }
+                    }
                 }
             }
             slint::RenderingState::RenderingTeardown => {

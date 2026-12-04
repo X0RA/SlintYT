@@ -103,10 +103,9 @@ impl RenderContext {
         })
     }
 
-    pub fn update(&self) {
-        unsafe {
-            ffi::mpv_render_context_update(self.raw.as_ptr());
-        }
+    pub fn needs_render(&self) -> bool {
+        let flags = unsafe { ffi::mpv_render_context_update(self.raw.as_ptr()) };
+        (flags & u64::from(ffi::mpv_render_update_flag_MPV_RENDER_UPDATE_FRAME)) != 0
     }
 
     pub fn render(&self, fbo: i32, width: i32, height: i32, flip: bool) -> Result<()> {

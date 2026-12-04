@@ -12,14 +12,14 @@ export component TwitchVideoCard inherits Rectangle {
     height: round(root.width * 9 / 16 / 1px) * 1px + 39px;
     VideoCard {
         video: {
-            id: "twitch:" + root.item.id, title: root.item.title, channel: root.item.channel,
+            id: root.item.kind == "Clip" ? root.item.id : "twitch:" + root.item.id, title: root.item.title, channel: root.item.channel,
             metadata: root.item.stats + (root.item.game != "" ? " · " + root.item.game : ""),
             duration: root.item.duration, thumbnail: root.thumbnail,
             initials: root.item.initials, tone: root.item.tone, avatar: root.item.avatar,
             watch-progress: round(root.progress),
         };
         channel-links: false;
-        bookmarks-available: true;
+        bookmarks-available: root.item.kind != "Clip";
         bookmark-collection: "your Twitch bookmarks";
         bookmark-membership: root.bookmarked ? 2 : 1;
         bookmark-toggle(id) => { root.bookmark-toggle(); }

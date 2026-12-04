@@ -18,7 +18,7 @@ export component AppWindow inherits Window {
         }
         HorizontalLayout { spacing: 20px;
             TwitchVideoCard { width: root.card-width; bookmarked: false; progress: 0; item: { id: "43", title: "Thumbnail loading", channel: "Channel", initials: "C", tone: #4b3ab3 }; }
-            TwitchVideoCard { width: root.card-width; bookmarked: false; progress: 100; thumbnail: @image-url("mock-thumbnail.svg"); item: { id: "44", title: "Finished broadcast", channel: "Another channel", duration: "45:00", initials: "AC", tone: #2a6b50 }; }
+            TwitchVideoCard { width: root.card-width; bookmarked: false; progress: 0; thumbnail: @image-url("mock-thumbnail.svg"); item: { id: "twitch-clip:ExampleClipSlug", kind: "Clip", title: "Twitch clip without bookmark button", channel: "Another channel", duration: "0:30", initials: "AC", tone: #2a6b50 }; }
         }
     }
 }

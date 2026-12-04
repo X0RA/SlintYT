@@ -109,13 +109,22 @@ enum SessionOutcome {
     Disconnected(bool, Option<String>),
 }
 
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const READ_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(15);
+
 async fn connect_and_read(
     channel: &str,
     badges: &BTreeMap<String, String>,
     third_party: Option<&EmoteSet>,
     send: &mpsc::Sender<LiveEvent>,
 ) -> SessionOutcome {
-    let Ok((mut ws, _)) = tokio_tungstenite::connect_async(IRC_WS_URL).await else {
+    let Ok(Ok((mut ws, _))) = tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        tokio_tungstenite::connect_async(IRC_WS_URL),
+    )
+    .await
+    else {
         return SessionOutcome::Disconnected(
             false,
             Some("Could not connect to Twitch live chat. Retrying…".into()),
@@ -129,18 +138,71 @@ async fn connect_and_read(
         format!("JOIN #{channel}\r\n"),
     ];
     for cmd in handshake {
-        if ws.send(Message::text(cmd)).await.is_err() {
+        if tokio::time::timeout(CONNECT_TIMEOUT, ws.send(Message::text(cmd)))
+            .await
+            .map_or(true, |r| r.is_err())
+        {
             return SessionOutcome::Disconnected(
                 false,
                 Some("Lost connection while joining Twitch live chat. Retrying…".into()),
             );
         }
     }
-    if send.send(LiveEvent::Connected).is_err() {
-        return SessionOutcome::Stopped;
-    }
 
-    while let Some(frame) = ws.next().await {
+    let mut joined = false;
+    let mut awaiting_pong = false;
+    let join_deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
+    let disconnect = |joined: bool| {
+        SessionOutcome::Disconnected(
+            joined,
+            (!joined).then(|| "Could not join Twitch live chat. Retrying…".into()),
+        )
+    };
+    loop {
+        let timeout = if !joined {
+            let Some(remaining) = join_deadline.checked_duration_since(tokio::time::Instant::now())
+            else {
+                return SessionOutcome::Disconnected(
+                    false,
+                    Some("Twitch live chat timed out. Retrying…".into()),
+                );
+            };
+            remaining
+        } else if awaiting_pong {
+            KEEPALIVE_TIMEOUT
+        } else {
+            READ_IDLE_TIMEOUT
+        };
+        let frame = match tokio::time::timeout(timeout, ws.next()).await {
+            Ok(Some(frame)) => {
+                awaiting_pong = false;
+                frame
+            }
+            Ok(None) => return disconnect(joined),
+            Err(_) if !joined => {
+                return SessionOutcome::Disconnected(
+                    false,
+                    Some("Twitch live chat timed out. Retrying…".into()),
+                );
+            }
+            Err(_) if !awaiting_pong => {
+                if tokio::time::timeout(
+                    KEEPALIVE_TIMEOUT,
+                    ws.send(Message::text("PING :keepalive\r\n")),
+                )
+                .await
+                .map_or(true, |r| r.is_err())
+                {
+                    return disconnect(joined);
+                }
+                awaiting_pong = true;
+                continue;
+            }
+            Err(_) => {
+                return SessionOutcome::Disconnected(true, None);
+            }
+        };
+
         match frame {
             Ok(Message::Text(text)) => {
                 for raw in text.as_str().split('\n') {
@@ -150,33 +212,66 @@ async fn connect_and_read(
                     }
                     if let Some(rest) = line.strip_prefix("PING") {
                         let pong = format!("PONG{rest}\r\n");
-                        if ws.send(Message::text(pong)).await.is_err() {
-                            return SessionOutcome::Disconnected(true, None);
+                        if tokio::time::timeout(KEEPALIVE_TIMEOUT, ws.send(Message::text(pong)))
+                            .await
+                            .map_or(true, |r| r.is_err())
+                        {
+                            return disconnect(joined);
                         }
                         continue;
                     }
                     if is_reconnect_notice(line) {
                         return SessionOutcome::ReconnectNow;
                     }
-                    if let Some(msg) = parse_irc_line(line, badges, third_party)
-                        && send.send(LiveEvent::Message(msg)).is_err()
-                    {
-                        return SessionOutcome::Stopped;
+                    if !joined && is_join_confirmed(line) {
+                        joined = true;
+                        if send.send(LiveEvent::Connected).is_err() {
+                            return SessionOutcome::Stopped;
+                        }
+                    }
+                    if let Some(msg) = parse_irc_line(line, badges, third_party) {
+                        if !joined {
+                            joined = true;
+                            if send.send(LiveEvent::Connected).is_err() {
+                                return SessionOutcome::Stopped;
+                            }
+                        }
+                        if send.send(LiveEvent::Message(msg)).is_err() {
+                            return SessionOutcome::Stopped;
+                        }
                     }
                 }
             }
             Ok(Message::Ping(payload)) => {
-                if ws.send(Message::Pong(payload)).await.is_err() {
-                    return SessionOutcome::Disconnected(true, None);
+                if tokio::time::timeout(KEEPALIVE_TIMEOUT, ws.send(Message::Pong(payload)))
+                    .await
+                    .map_or(true, |r| r.is_err())
+                {
+                    return disconnect(joined);
                 }
             }
+            Ok(Message::Pong(_)) => {}
             Ok(Message::Close(_)) | Err(_) => {
-                return SessionOutcome::Disconnected(true, None);
+                return disconnect(joined);
             }
             _ => {}
         }
     }
-    SessionOutcome::Disconnected(true, None)
+}
+
+fn is_join_confirmed(line: &str) -> bool {
+    let rest = if let Some(after_tags) = line.strip_prefix('@') {
+        after_tags.split_once(' ').map_or("", |(_, tail)| tail)
+    } else {
+        line
+    };
+    let rest = if let Some(after_prefix) = rest.strip_prefix(':') {
+        after_prefix.split_once(' ').map_or("", |(_, tail)| tail)
+    } else {
+        rest
+    };
+    let cmd = rest.split_whitespace().next().unwrap_or("");
+    matches!(cmd, "JOIN" | "366" | "ROOMSTATE")
 }
 
 fn justinfan_nick() -> String {

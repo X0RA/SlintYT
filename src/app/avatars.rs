@@ -114,11 +114,38 @@ thread_local! {
     static AVATARS: RefCell<Avatars> = RefCell::default();
 }
 
+thread_local! {
+    static EPOCH_TIMER: slint::Timer = slint::Timer::default();
+    static EPOCH_PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn bump_avatar_epoch_coalesced(app: &AppWindow) {
+    EPOCH_PENDING.with(|pending| {
+        if !pending.replace(true) {
+            let weak = app.as_weak();
+            EPOCH_TIMER.with(|timer| {
+                timer.start(
+                    slint::TimerMode::SingleShot,
+                    Duration::from_millis(33),
+                    move || {
+                        EPOCH_PENDING.with(|p| p.set(false));
+                        if let Some(app) = weak.upgrade() {
+                            let state = app.global::<AppState>();
+                            state.set_avatar_epoch(state.get_avatar_epoch().wrapping_add(1));
+                        }
+                    },
+                );
+            });
+        }
+    });
+}
+
 pub(super) fn wire(app: &AppWindow, runtime: tokio::runtime::Handle) {
     let http = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        .unwrap_or_default();
+        .expect("reqwest client with no redirects");
+    let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
     let weak = app.as_weak();
     app.global::<AppState>()
         .on_avatar_image(move |url, _epoch| {
@@ -130,9 +157,17 @@ pub(super) fn wire(app: &AppWindow, runtime: tokio::runtime::Handle) {
                     return image.clone();
                 }
                 if avatars.can_request(url.as_str(), Instant::now()) {
-                    let (weak, http, retry_runtime, url) =
-                        (weak.clone(), http.clone(), runtime.clone(), url.to_string());
+                    let (weak, http, semaphore, retry_runtime, url) = (
+                        weak.clone(),
+                        http.clone(),
+                        semaphore.clone(),
+                        runtime.clone(),
+                        url.to_string(),
+                    );
                     runtime.spawn(async move {
+                        let Ok(_permit) = semaphore.acquire_owned().await else {
+                            return;
+                        };
                         let result = youtube::download_thumbnail(&http, &url).await;
                         let retry_weak = weak.clone();
                         update(&weak, move |app| {
@@ -154,8 +189,7 @@ pub(super) fn wire(app: &AppWindow, runtime: tokio::runtime::Handle) {
                                     }
                                 });
                             if loaded {
-                                let state = app.global::<AppState>();
-                                state.set_avatar_epoch(state.get_avatar_epoch().wrapping_add(1));
+                                bump_avatar_epoch_coalesced(&app);
                             } else if schedule_retry {
                                 retry_runtime.spawn(async move {
                                     tokio::time::sleep(RETRY_AFTER).await;

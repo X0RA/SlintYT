@@ -39,7 +39,7 @@ async fn open_data_folder() -> Result<()> {
         .await
         .context("Could not open the app data folder in your file manager.")?;
     // Explorer may return 1 after handing the folder to an existing instance.
-    if !status.success() && !(cfg!(windows) && status.code() == Some(1)) {
+    if !(status.success() || cfg!(windows) && status.code() == Some(1)) {
         anyhow::bail!("Could not open the app data folder in your file manager.");
     }
     Ok(())

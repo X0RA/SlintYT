@@ -38,7 +38,10 @@ impl Renderer {
             None
         };
         let target = replacement.as_ref().unwrap_or(&self.texture);
-        self.context.update();
+        let needs_render = self.context.needs_render();
+        if !needs_render && replacement.is_none() && self.published {
+            return Ok(None);
+        }
         unsafe {
             let gl = &target.gl;
             let previous_draw =

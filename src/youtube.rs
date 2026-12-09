@@ -1040,8 +1040,14 @@ fn collect(
     history_date: Option<&str>,
 ) -> Result<()> {
     let unfamiliar = || {
-        #[cfg(test)]
-        eprintln!("Unfamiliar content structure: {}", tests::schema(value, 4));
+        eprintln!("Unfamiliar content structure: {}", schema(value, 4));
+        if let Some(kind) = value
+            .pointer("/lockupViewModel/contentType")
+            .and_then(Value::as_str)
+            .filter(|s| s.starts_with("LOCKUP_CONTENT_TYPE_"))
+        {
+            eprintln!("Unfamiliar lockupViewModel contentType: {kind}");
+        }
         anyhow::anyhow!(
             "YouTube returned an unfamiliar page format. Please refresh or update the app."
         )
@@ -1069,6 +1075,12 @@ fn collect(
                 "didYouMeanRenderer",
                 "showingResultsForRenderer",
                 "continuationItemRendererDisabled",
+                "postRenderer",
+                "backstagePostThreadRenderer",
+                "backstagePostRenderer",
+                "sharedPostRenderer",
+                "statementBannerRenderer",
+                "inlineSurveyRenderer",
             ]
             .iter()
             .any(|key| object.contains_key(*key))
@@ -1774,33 +1786,33 @@ async fn thumbnail_request(http: &reqwest::Client, url: &reqwest::Url) -> Result
     Ok(bytes)
 }
 
+/// Field names, types and array lengths only. Never include response values,
+/// titles, account IDs, URLs, continuation tokens or authentication material.
+fn schema(value: &Value, depth: usize) -> Value {
+    match value {
+        Value::Object(fields) if depth > 0 => Value::Object(
+            fields
+                .iter()
+                .filter(|(key, _)| key.chars().all(|c| c.is_ascii_alphabetic()))
+                .map(|(key, value)| (key.clone(), schema(value, depth - 1)))
+                .collect(),
+        ),
+        Value::Array(items) if depth > 0 => json!({
+            "length": items.len(),
+            "first": items.first().map(|v| schema(v, depth - 1)),
+        }),
+        Value::Object(_) => json!("object"),
+        Value::Array(_) => json!("array"),
+        Value::String(_) => json!("string"),
+        Value::Number(_) => json!("number"),
+        Value::Bool(_) => json!("bool"),
+        Value::Null => Value::Null,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Field names, types and array lengths only. Never include response values,
-    /// titles, account IDs, URLs, continuation tokens or authentication material.
-    pub(super) fn schema(value: &Value, depth: usize) -> Value {
-        match value {
-            Value::Object(fields) if depth > 0 => Value::Object(
-                fields
-                    .iter()
-                    .filter(|(key, _)| key.chars().all(|c| c.is_ascii_alphabetic()))
-                    .map(|(key, value)| (key.clone(), schema(value, depth - 1)))
-                    .collect(),
-            ),
-            Value::Array(items) if depth > 0 => json!({
-                "length": items.len(),
-                "first": items.first().map(|v| schema(v, depth - 1)),
-            }),
-            Value::Object(_) => json!("object"),
-            Value::Array(_) => json!("array"),
-            Value::String(_) => json!("string"),
-            Value::Number(_) => json!("number"),
-            Value::Bool(_) => json!("bool"),
-            Value::Null => Value::Null,
-        }
-    }
 
     #[tokio::test]
     #[ignore = "requires explicit SLINTYT_TEST_PROFILE authorization and network access"]
@@ -2567,6 +2579,44 @@ mod tests {
         assert_eq!(page.videos[0].id, "abcdefghijk");
         assert_eq!(page.videos[1].id, "lmnopqrstuv");
         assert!(page.videos.iter().all(|v| !v.thumbnail.is_empty()));
+    }
+
+    #[test]
+    fn community_posts_banners_and_surveys_do_not_block_the_home_feed() {
+        let data = json!({"contents": {"richGridRenderer": {"contents": [
+            {"richItemRenderer": {"content": {"videoRenderer": {
+                "videoId": "abcdefghijk",
+                "title": {"simpleText": "Before post"}
+            }}}},
+            {"richItemRenderer": {"content": {"postRenderer": {
+                "postId": "UgkxExamplePostId",
+                "contentText": {"runs": [{"text": "Community update"}]}
+            }}}},
+            {"richItemRenderer": {"content": {"backstagePostThreadRenderer": {
+                "post": {"backstagePostRenderer": {"postId": "UgkxThreadPost"}}
+            }}}},
+            {"richItemRenderer": {"content": {"sharedPostRenderer": {
+                "postId": "UgkxSharedPost"
+            }}}},
+            {"richSectionRenderer": {"content": {"statementBannerRenderer": {
+                "title": {"simpleText": "Announcement"}
+            }}}},
+            {"richSectionRenderer": {"content": {"inlineSurveyRenderer": {
+                "question": {"simpleText": "How are these recommendations?"}
+            }}}},
+            {"richItemRenderer": {"content": {"videoRenderer": {
+                "videoId": "lmnopqrstuv",
+                "title": {"simpleText": "After post"}
+            }}}}
+        ]}}});
+        let page = parse_home(&data.to_string()).unwrap();
+        assert_eq!(
+            page.videos
+                .iter()
+                .map(|v| v.id.as_str())
+                .collect::<Vec<_>>(),
+            ["abcdefghijk", "lmnopqrstuv"]
+        );
     }
 
     #[test]

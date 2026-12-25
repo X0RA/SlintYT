@@ -2025,7 +2025,7 @@ mod startup_tests {
 
     #[tokio::test]
     async fn playback_without_resume_does_not_wait_for_metadata() {
-        let mut metadata = Box::pin(std::future::pending::<Option<u32>>());
+        let mut metadata = std::pin::pin!(std::future::pending::<Option<u32>>());
         let result = tokio::time::timeout(
             std::time::Duration::from_millis(100),
             startup(async { "stream" }, metadata.as_mut(), false),
@@ -2038,7 +2038,7 @@ mod startup_tests {
     #[tokio::test]
     async fn resume_waits_for_metadata_and_retains_the_server_position() {
         let (send, receive) = tokio::sync::oneshot::channel();
-        let mut metadata = Box::pin(async { receive.await.ok() });
+        let mut metadata = std::pin::pin!(async { receive.await.ok() });
         let mut startup = Box::pin(startup(async { "stream" }, metadata.as_mut(), true));
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(20), &mut startup)
@@ -2052,7 +2052,7 @@ mod startup_tests {
     #[tokio::test]
     async fn early_metadata_is_kept_while_streams_load() {
         let (send, receive) = tokio::sync::oneshot::channel();
-        let mut metadata = Box::pin(async { Some(42) });
+        let mut metadata = std::pin::pin!(async { Some(42) });
         let mut startup = Box::pin(startup(
             async { receive.await.unwrap() },
             metadata.as_mut(),

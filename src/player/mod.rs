@@ -70,6 +70,7 @@ pub struct Playback {
     cookies: RwLock<Option<Arc<str>>>,
     task: Mutex<Option<JoinHandle<()>>>,
     subtitle_task: Mutex<Option<JoinHandle<()>>>,
+    standby: Mutex<Option<resolve::Standby>>,
     prefetch_task: Mutex<Option<JoinHandle<()>>>,
     prefetch_attempt: Mutex<Option<std::time::Instant>>,
     recovery: Mutex<resolve::Mode>,
@@ -216,8 +217,17 @@ impl Drop for Playback {
 impl Playback {
     pub fn set_session(&self, session: &crate::youtube::Session, recover: progress::Recover) {
         self.set_cookies(session.playback_cookies());
+        self.prepare_lookup();
         *self.progress.write().unwrap() = session.progress.clone();
         self.set_progress_recoverer(Some(recover));
+    }
+
+    fn prepare_lookup(&self) {
+        let mut standby = self.standby.lock().unwrap();
+        if self.engine.is_some() && standby.is_none() && self.cookies.read().unwrap().is_some() {
+            let selection = self.preferences.read().unwrap().selection();
+            *standby = Some(resolve::Standby::new(&self.runtime, selection));
+        }
     }
 
     /// Same-account recovery must not interrupt a video opened while the feed
@@ -246,6 +256,7 @@ impl Playback {
     }
 
     pub async fn shutdown(&self) {
+        self.standby.lock().unwrap().take();
         if let Some(worker) = self.inhibitor.begin_shutdown() {
             let _ = tokio::task::spawn_blocking(move || {
                 let _ = worker.join();
@@ -274,6 +285,7 @@ impl Playback {
 
     /// Forgets the account entirely, used when its saved profile is removed.
     pub fn clear_session(&self) {
+        self.standby.lock().unwrap().take();
         self.cancel();
         self.inhibitor.release();
         self.forget_preview();
@@ -467,7 +479,7 @@ impl Playback {
         // requests, progress reporting, or subtitle downloads are made here.
         *task = Some(self.runtime.spawn(async move {
             if let Ok(lookup) =
-                resolve::resolve(&id, &cookies, &selection, resolve::Mode::Normal).await
+                resolve::resolve(None, &id, &cookies, &selection, resolve::Mode::Normal).await
             {
                 cache.lock().unwrap().store(
                     generation,
@@ -846,7 +858,21 @@ impl Playback {
                 } else if let Some(media) = cache.lock().unwrap().automatic(&id, &selection_key) {
                     return Ok(media);
                 }
-                let lookup = resolve::resolve(&id, &cookies, &selection, start.recovery).await?;
+                let automatic =
+                    start.quality.is_none() && start.recovery == resolve::Mode::Normal && !twitch;
+                let standby = if automatic {
+                    owner
+                        .upgrade()
+                        .and_then(|player| player.standby.lock().unwrap().take())
+                } else {
+                    None
+                };
+                let lookup =
+                    resolve::resolve(standby, &id, &cookies, &selection, start.recovery).await;
+                if automatic && let Some(player) = owner.upgrade() {
+                    player.prepare_lookup();
+                }
+                let lookup = lookup?;
                 if let Ok(catalogue) = &lookup.catalogue {
                     let catalogue = catalogue.clone();
                     let formats_owner = owner.clone();
@@ -1214,6 +1240,7 @@ pub fn install(app: &AppWindow, runtime: Handle) -> Arc<Playback> {
         cookies: RwLock::new(None),
         task: Mutex::new(None),
         subtitle_task: Mutex::new(None),
+        standby: Mutex::new(None),
         prefetch_task: Mutex::new(None),
         prefetch_attempt: Mutex::new(None),
         recovery: Mutex::new(resolve::Mode::Normal),
@@ -1765,6 +1792,8 @@ pub fn install(app: &AppWindow, runtime: Handle) -> Arc<Playback> {
     let (weak, owner) = (app.as_weak(), player.clone());
     state.on_player_close(move || {
         owner.cancel();
+        // Closing during extraction aborts the task before it can refill the slot.
+        owner.prepare_lookup();
         owner.forget_preview();
         owner.preview.lock().unwrap().leave();
         if let Some(app) = weak.upgrade() {

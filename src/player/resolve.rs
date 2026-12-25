@@ -4,7 +4,7 @@ use serde::Deserialize;
 use std::{collections::BTreeMap, ffi::OsStr, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    process::Command,
+    process::{Child, Command},
 };
 use zeroize::Zeroizing;
 
@@ -119,8 +119,68 @@ pub(super) struct Lookup {
     pub catalogue: Result<super::quality::Catalogue, String>,
 }
 
+/// One idle yt-dlp process. It blocks reading its configuration from stdin:
+/// no URL, account data or network request until a real cache miss.
+pub(super) struct Standby {
+    key: String,
+    ready: tokio::sync::oneshot::Receiver<Prepared>,
+}
+
+struct Prepared {
+    child: Child,
+    // Retain the installation while idle, even across a tool update.
+    #[cfg(target_os = "macos")]
+    tools: crate::macos_tools::InstalledTools,
+}
+
+impl Standby {
+    pub fn new(runtime: &tokio::runtime::Handle, selection: StreamSelection) -> Self {
+        let key = selection.cache_key();
+        let (send, ready) = tokio::sync::oneshot::channel();
+        runtime.spawn(async move {
+            #[cfg(target_os = "macos")]
+            let Ok(tools) = crate::macos_tools::installed_paths().await else {
+                return;
+            };
+            #[cfg(target_os = "macos")]
+            let executable = tools.yt_dlp.as_os_str();
+            #[cfg(not(target_os = "macos"))]
+            let executable = OsStr::new("yt-dlp");
+            if !send.is_closed()
+                && let Ok(child) = spawn(executable, false, &selection, None).await
+            {
+                let _ = send.send(Prepared {
+                    child,
+                    #[cfg(target_os = "macos")]
+                    tools,
+                });
+            }
+        });
+        Self { key, ready }
+    }
+
+    fn take(mut self, selection: &StreamSelection, _executable: &OsStr) -> Option<Child> {
+        if self.key != selection.cache_key() {
+            return None;
+        }
+        // Never wait for preparation or use an obsolete installation.
+        let mut prepared = self.ready.try_recv().ok()?;
+        #[cfg(target_os = "macos")]
+        if prepared.tools.yt_dlp.as_os_str() != _executable {
+            return None;
+        }
+        prepared
+            .child
+            .try_wait()
+            .ok()?
+            .is_none()
+            .then_some(prepared.child)
+    }
+}
+
 /// macOS uses app-private playback tools; other platforms use PATH.
 pub(super) async fn resolve(
+    standby: Option<Standby>,
     id: &str,
     cookies: &str,
     selection: &StreamSelection,
@@ -132,7 +192,9 @@ pub(super) async fn resolve(
     let executable = paths.yt_dlp.as_os_str();
     #[cfg(not(target_os = "macos"))]
     let executable = OsStr::new("yt-dlp");
+    let child = standby.and_then(|idle| idle.take(selection, executable));
     resolve_with(
+        child,
         executable,
         id,
         cookies,
@@ -170,6 +232,7 @@ async fn catalogue_with(
     tokio::time::timeout(timeout, async {
         let attempt = async |cookies: &str, timeout| {
             let output = extract(
+                None,
                 executable,
                 id,
                 cookies,
@@ -200,6 +263,7 @@ async fn catalogue_with(
 }
 
 async fn resolve_with(
+    child: Option<Child>,
     executable: &OsStr,
     id: &str,
     cookies: &str,
@@ -216,6 +280,7 @@ async fn resolve_with(
     // extraction. Both attempts share a deadline; cancellation kills the child.
     tokio::time::timeout(timeout, async {
         match run(
+            child,
             executable,
             id,
             if signed_in { cookies } else { "" },
@@ -226,7 +291,7 @@ async fn resolve_with(
         .await
         {
             Ok(lookup) => Ok(lookup),
-            Err(_) if signed_in => run(executable, id, "", timeout, selection, check).await,
+            Err(_) if signed_in => run(None, executable, id, "", timeout, selection, check).await,
             Err(error) => Err(error),
         }
     })
@@ -302,6 +367,7 @@ pub(super) fn cookie_header(cookies: &str) -> Result<Zeroizing<String>> {
 }
 
 async fn run(
+    child: Option<Child>,
     executable: &OsStr,
     id: &str,
     cookies: &str,
@@ -309,7 +375,7 @@ async fn run(
     selection: &StreamSelection,
     check: bool,
 ) -> Result<Lookup> {
-    let output = extract(executable, id, cookies, check, timeout, selection).await?;
+    let output = extract(child, executable, id, cookies, check, timeout, selection).await?;
     let mut media = parse_media(&output)?;
     // A malformed catalogue must not prevent an otherwise playable video.
     let catalogue = if is_twitch(id) {
@@ -322,7 +388,80 @@ async fn run(
     Ok(Lookup { media, catalogue })
 }
 
+async fn spawn(
+    executable: &OsStr,
+    check: bool,
+    selection: &StreamSelection,
+    url: Option<&str>,
+) -> Result<Child> {
+    let mut command = Command::new(executable);
+    #[cfg(target_os = "macos")]
+    {
+        // Only the app-managed executable needs the managed runtime. Test
+        // executables still exercise the exact same stdin/argument handling.
+        if std::path::Path::new(executable).file_name() == Some(OsStr::new("yt-dlp_macos")) {
+            let tools = crate::macos_tools::installed_paths().await?;
+            command
+                .arg("--js-runtimes")
+                .arg(format!("deno:{}", tools.deno.display()));
+        }
+    }
+    if !selection.sort.is_empty() {
+        command.arg("--format-sort").arg(&selection.sort);
+    }
+    if let Some(dirs) = directories::BaseDirs::new() {
+        command
+            .arg("--cache-dir")
+            .arg(dirs.cache_dir().join("slintyt").join("yt-dlp"));
+    } else {
+        command.arg("--no-cache-dir");
+    }
+    command.args([
+        "--ignore-config",
+        "--no-plugin-dirs",
+        "--config-locations",
+        "-",
+        "--no-playlist",
+        "--skip-download",
+        "--no-warnings",
+        if check {
+            "--check-formats"
+        } else {
+            "--no-check-formats"
+        },
+        "--socket-timeout",
+        "15",
+        "--retries",
+        "2",
+        "--extractor-retries",
+        "1",
+        "--format",
+        &selection.format,
+        "--dump-single-json",
+    ]);
+    if let Some(url) = url {
+        command.arg("--").arg(url);
+    }
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|_| {
+            #[cfg(target_os = "macos")]
+            return anyhow::anyhow!(
+                "yt-dlp could not be started. Check for updates in Settings → yt-dlp."
+            );
+            #[cfg(not(target_os = "macos"))]
+            anyhow::anyhow!(
+                "yt-dlp could not be started. Install yt-dlp and make sure it is on PATH."
+            )
+        })
+}
+
 async fn extract(
+    child: Option<Child>,
     executable: &OsStr,
     id: &str,
     cookies: &str,
@@ -354,74 +493,21 @@ async fn extract(
     } else {
         bail!("This video has an invalid ID.");
     };
-    let mut command = Command::new(executable);
-    #[cfg(target_os = "macos")]
-    {
-        // Only the app-managed executable needs the managed runtime. Test
-        // executables still exercise the exact same stdin/argument handling.
-        if std::path::Path::new(executable).file_name() == Some(OsStr::new("yt-dlp_macos")) {
-            let tools = crate::macos_tools::installed_paths().await?;
-            command
-                .arg("--js-runtimes")
-                .arg(format!("deno:{}", tools.deno.display()));
-        }
-    }
-    if !selection.sort.is_empty() {
-        command.arg("--format-sort").arg(&selection.sort);
-    }
-    if let Some(dirs) = directories::BaseDirs::new() {
-        command
-            .arg("--cache-dir")
-            .arg(dirs.cache_dir().join("slintyt").join("yt-dlp"));
-    } else {
-        command.arg("--no-cache-dir");
-    }
-    let mut child = command
-        .args([
-            "--ignore-config",
-            "--no-plugin-dirs",
-            "--config-locations",
-            "-",
-            "--no-playlist",
-            "--skip-download",
-            "--no-warnings",
-            if check {
-                "--check-formats"
-            } else {
-                "--no-check-formats"
-            },
-            "--socket-timeout",
-            "15",
-            "--retries",
-            "2",
-            "--extractor-retries",
-            "1",
-            "--format",
-            &selection.format,
-            "--dump-single-json",
-            "--",
-        ])
-        .arg(url)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|_| {
-            #[cfg(target_os = "macos")]
-            return anyhow::anyhow!(
-                "yt-dlp could not be started. Check for updates in Settings → yt-dlp."
-            );
-            #[cfg(not(target_os = "macos"))]
-            anyhow::anyhow!(
-                "yt-dlp could not be started. Install yt-dlp and make sure it is on PATH."
-            )
-        })?;
+    let prepared = child.is_some() && !check;
+    let mut child = match child {
+        Some(child) if !check => child,
+        _ => spawn(executable, check, selection, Some(&url)).await?,
+    };
     let output = tokio::time::timeout(timeout, async move {
         let mut stdin = child.stdin.take().context("Could not prepare video lookup.")?;
         let stdout = child.stdout.take().context("Could not read video lookup.")?;
         let write = async move {
             stdin.write_all(config.as_bytes()).await?;
+            if prepared {
+                // Only the fixed URLs above, built from validated IDs, reach stdin.
+                stdin.write_all(url.as_bytes()).await?;
+                stdin.write_all(b"\n").await?;
+            }
             drop(stdin);
             Ok::<_, anyhow::Error>(())
         };
@@ -601,6 +687,70 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn prepared_lookup_waits_for_the_selected_video_and_current_session() {
+        let root = tempfile::tempdir().unwrap();
+        let exe = fake_executable(
+            root.path(),
+            r#"
+case "$*" in *abcdefghijk*|*synthetic-secret*) exit 1;; esac
+case "$*" in *--no-check-formats*--format*) ;; *) exit 2;; esac
+config=$(cat)
+case "$config" in *'Cookie: SAPISID=synthetic-secret'*) ;; *) exit 3;; esac
+[ "$(printf '%s' "$config" | tail -1)" = 'https://www.youtube.com/watch?v=abcdefghijk' ] || exit 4
+printf '%s\n' '{"url":"https://cdn.example/prepared"}'
+"#,
+        );
+        let selection = StreamSelection::default();
+        let child = spawn(exe.as_os_str(), false, &selection, None)
+            .await
+            .unwrap();
+        // No second process can satisfy the lookup.
+        let lookup = resolve_with(
+            Some(child),
+            OsStr::new("missing-fallback-executable"),
+            "abcdefghijk",
+            ".youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\tsynthetic-secret\n",
+            Duration::from_secs(3),
+            &selection,
+            Mode::Normal,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            lookup.media.source().unwrap(),
+            "https://cdn.example/prepared"
+        );
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[tokio::test]
+    async fn standby_rejects_stale_settings_and_exited_processes() {
+        let root = tempfile::tempdir().unwrap();
+        let exe = fake_executable(root.path(), "cat >/dev/null");
+        let selection = StreamSelection::default();
+        for exited in [false, true] {
+            let mut child = spawn(exe.as_os_str(), false, &selection, None)
+                .await
+                .unwrap();
+            if exited {
+                child.kill().await.unwrap();
+            }
+            let (send, ready) = tokio::sync::oneshot::channel();
+            assert!(send.send(Prepared { child }).is_ok());
+            let idle = Standby {
+                key: selection.cache_key(),
+                ready,
+            };
+            let mut requested = selection.clone();
+            if !exited {
+                requested.sort = "res:720".into();
+            }
+            assert!(idle.take(&requested, exe.as_os_str()).is_none());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn executable_receives_no_secret_arguments_and_failures_are_sanitized() {
         let root = tempfile::tempdir().unwrap();
         let exe = fake_executable(
@@ -617,6 +767,7 @@ printf '%s\n' '{"url":"https://cdn.example/video"}'
         let cookies = ".youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\tsynthetic-secret\n";
         assert!(
             run(
+                None,
                 exe.as_os_str(),
                 "abcdefghijk",
                 cookies,
@@ -632,6 +783,7 @@ printf '%s\n' '{"url":"https://cdn.example/video"}'
             "echo synthetic-secret >&2\necho synthetic-secret\nexit 1\n",
         );
         let result = run(
+            None,
             exe.as_os_str(),
             "abcdefghijk",
             cookies,
@@ -649,6 +801,7 @@ printf '%s\n' '{"url":"https://cdn.example/video"}'
         );
         fake_executable(root.path(), "exec sleep 30\n");
         let result = run(
+            None,
             exe.as_os_str(),
             "abcdefghijk",
             "",
@@ -660,6 +813,7 @@ printf '%s\n' '{"url":"https://cdn.example/video"}'
         assert!(result.err().unwrap().to_string().contains("timed out"));
         assert!(
             run(
+                None,
                 root.path().join("missing").as_os_str(),
                 "abcdefghijk",
                 "",
@@ -696,6 +850,7 @@ printf '%s\n' '{"url":"https://cdn.example/account","formats":[{"format_id":"v",
 "#,
         );
         let media = resolve_with(
+            None,
             exe.as_os_str(),
             "abcdefghijk",
             cookies,
@@ -733,6 +888,7 @@ printf '%s\n' '{"url":"https://cdn.example/public"}'
 "#,
         );
         let media = resolve_with(
+            None,
             exe.as_os_str(),
             "abcdefghijk",
             cookies,
@@ -759,6 +915,7 @@ exit 1
         );
         assert!(
             resolve_with(
+                None,
                 exe.as_os_str(),
                 "abcdefghijk",
                 "",
@@ -775,6 +932,7 @@ exit 1
         );
         fake_executable(root.path(), "cat >/dev/null\nexec sleep 30\n");
         let error = resolve_with(
+            None,
             exe.as_os_str(),
             "abcdefghijk",
             ".youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\tsynthetic-secret\n",
@@ -807,6 +965,7 @@ printf '%s\n' '{"url":"https://cdn.example/public"}'
 "#,
         );
         let lookup = resolve_with(
+            None,
             exe.as_os_str(),
             "abcdefghijk",
             cookies,
@@ -827,6 +986,7 @@ printf '%s\n' '{"url":"https://cdn.example/checked"}'
 "#,
         );
         let lookup = resolve_with(
+            None,
             exe.as_os_str(),
             "abcdefghijk",
             cookies,
@@ -860,6 +1020,7 @@ fi
         );
         let cookies = ".youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\tsynthetic-secret\n";
         let lookup = resolve_with(
+            None,
             exe.as_os_str(),
             "abcdefghijk",
             cookies,
@@ -907,6 +1068,7 @@ fi
         );
         let id = std::env::var("SLINTYT_TEST_VIDEO").unwrap_or_else(|_| "dQw4w9WgXcQ".into());
         let media = resolve(
+            None,
             &id,
             &cookies,
             &crate::playback_settings::Preferences::default().selection(),

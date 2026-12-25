@@ -138,6 +138,9 @@ export global AppState {
     in-out property <bool> hide-shorts: true;
     callback hide-shorts-changed(bool);
     in-out property <[FeedSection]> sections;
+    in-out property <bool> feed-rows: false;
+    // Channel subscriptions and editable playlist entries have dedicated lists.
+    out property <bool> card-feed: view-kind != 6 && view-kind != 4;
     in-out property <int> feed-columns: 3;
     callback reflow-feed(int);
     pure callback matches(string, string) -> bool;

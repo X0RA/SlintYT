@@ -1,11 +1,11 @@
 import { Button, Palette } from "std-widgets.slint";
 import { AppContent } from "../app-content.slint";
 import { AppState } from "../state.slint";
-export { AppState, BrowserProfile, VideoData, FeedSection, CommentData, Breadcrumb, LinkData } from "../state.slint";
+export { ChapterData, TimelineSegment, ChatRow, ChatImage, AppState, BrowserProfile, VideoData, FeedSection, CommentData, Breadcrumb, LinkData, TwitchResult, TwitchRecent, TwitchFollow, BlockedChannelData } from "../state.slint";
 export component AppWindow inherits Window {
     title: "SlintYT app preview";
     icon: @image-url("../assets/appicon.png");
-    preferred-width: 1280px; preferred-height: 820px;
+    preferred-width: 1320px; preferred-height: 820px;
     min-width: 480px; min-height: 540px;
     init => {
         AppState.bookmarks-enabled = true;
@@ -29,7 +29,7 @@ export component AppWindow inherits Window {
             {name: "Example creator", label: "Helium · Default", initials: "EC"}
         ];
         AppState.active-profile = 2;
-        AppState.videos = [{ id: "abcdefghijk", title: "Building a desktop app with Rust and Slint", channel: "Example channel", initials:"EC", tone:#3b4a63, thumbnail:@image-url("mock-thumbnail.svg"), metadata: "12K views · 2 days ago", duration: "24:10", watched: 1, watch-progress: 42 }, { id: "lmnopqrstuv", title: "A very long title that wraps cleanly without hiding channel information", channel: "Workshop", initials:"W", tone:#5e4a35, thumbnail:@image-url("mock-thumbnail.svg"), metadata: "3K views · 1 week ago", duration: "1:12:36", watched: 2, watch-progress: -1 }, { id: "12345678901", title: "Live from the studio", channel: "Studio", initials:"S", tone:#3e5a4c, thumbnail:@image-url("mock-thumbnail.svg"), metadata: "Streaming now", duration: "LIVE", watched: 0, watch-progress: -1 }, { id: "abcdefghijl", title: "The quiet side of the city", channel: "On foot", initials:"OF", tone:#5a3f5e, thumbnail:@image-url("mock-thumbnail.svg"), metadata: "8K views · 3 days ago", duration: "18:27" }];
+        AppState.videos = [{ id: "abcdefghijk", title: "Building a desktop app with Rust and Slint", channel: "Example channel", initials:"EC", tone:#3b4a63, thumbnail:@image-url("mock-thumbnail.svg"), metadata: "12K views · 2 days ago", duration: "24:10", watched: 1, watch-progress: 42 }, { id: "lmnopqrstuv", title: "A very long title that spans three lines in Rows without shifting the channel icon, views or timestamp", channel: "Workshop", initials:"W", tone:#5e4a35, thumbnail:@image-url("mock-thumbnail.svg"), metadata: "3K views · 1 week ago", duration: "1:12:36", watched: 2, watch-progress: -1 }, { id: "12345678901", title: "Live from the studio", channel: "Studio", initials:"S", tone:#3e5a4c, thumbnail:@image-url("mock-thumbnail.svg"), metadata: "Streaming now", duration: "LIVE", watched: 0, watch-progress: -1 }, { id: "abcdefghijl", title: "The quiet side of the city", channel: "On foot", initials:"OF", tone:#5a3f5e, thumbnail:@image-url("mock-thumbnail.svg"), metadata: "8K views · 3 days ago", duration: "18:27" }];
         AppState.watch-note = "Using cached watch history · 1273 watched videos. Refreshing recent watches…";
         AppState.sync-count = "1273";
         AppState.sync-title = "Up to date";

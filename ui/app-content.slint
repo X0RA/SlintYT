@@ -9,6 +9,7 @@ import { TwitchPage } from "views/twitch-page.slint";
 import { AppLoading } from "components/app-loading.slint";
 import { NavRail } from "components/nav-rail.slint";
 import { SyncMenu } from "components/sync-menu.slint";
+import { FeedLayout } from "components/feed-layout.slint";
 import { SearchBar } from "components/search-bar.slint";
 import { SearchSuggestions } from "components/search-suggestions.slint";
 import { MiniPlayer } from "components/mini-player.slint";
@@ -85,14 +86,20 @@ export component AppContent inherits Rectangle {
             }
             if !AppState.settings-open && !AppState.twitch-open : Rectangle {
                 x: 0px; y: 0px; width: parent.width; height: parent.height;
-                HorizontalLayout {
-                    y: 24px; height: 48px; padding-left: root.narrow ? 16px : 32px; padding-right: self.padding-left; alignment: center;
-                    search := SearchBar {
-                        width: min(600px, parent.width - parent.padding-left * 2);
-                        text <=> AppState.search-text;
-                        edited(text) => { AppState.search-input-changed(text); }
-                        submitted(query) => { search.blur(); AppState.search(query); }
-                    }
+                private property <length> margin: root.narrow ? 16px : 32px;
+                private property <length> controls: AppState.card-feed ? (root.narrow ? 96px : 198px) : 0px;
+                search := SearchBar {
+                    y: 24px;
+                    width: min(600px, parent.width - 2 * parent.margin - parent.controls);
+                    x: min((parent.width - self.width) / 2, parent.width - parent.margin - parent.controls - self.width);
+                    text <=> AppState.search-text;
+                    edited(text) => { AppState.search-input-changed(text); }
+                    submitted(query) => { search.blur(); AppState.search(query); }
+                }
+                if AppState.card-feed : FeedLayout {
+                    x: parent.width - parent.margin - self.width; y: 28px;
+                    compact: root.narrow;
+                    rows <=> AppState.feed-rows;
                 }
                 if search.focused && (AppState.search-recent-items.length > 0 || AppState.search-suggestion-items.length > 0) : TouchArea {
                     y: 78px; height: parent.height - self.y;

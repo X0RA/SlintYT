@@ -1,0 +1,13 @@
+import { FeedLayout } from "../components/feed-layout.slint";
+import { Theme } from "../theme.slint";
+export { ChapterData, TimelineSegment, ChatRow, ChatImage, AppState, BrowserProfile, VideoData, FeedSection, CommentData, Breadcrumb, LinkData, TwitchResult, TwitchRecent, TwitchFollow, BlockedChannelData } from "../state.slint";
+
+export component AppWindow inherits Window {
+    title: "Feed layout preview";
+    width: 400px; height: 180px; background: Theme.background;
+    VerticalLayout {
+        alignment: center; spacing: 18px;
+        full := FeedLayout {}
+        FeedLayout { compact: true; rows <=> full.rows; }
+    }
+}

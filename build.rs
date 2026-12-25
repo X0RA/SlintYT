@@ -13,6 +13,7 @@ fn main() {
                     "app-loading",
                     "browser-picker",
                     "video-feed",
+                    "feed-layout",
                     "video-card",
                     "video-row",
                     "video-player",

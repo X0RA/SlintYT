@@ -1,0 +1,22 @@
+import { Theme } from "../theme.slint";
+import { ActionButton } from "action-button.slint";
+
+export component FeedLayout inherits Rectangle {
+    in-out property <bool> rows;
+    in property <bool> compact;
+    height: 40px; width: buttons.preferred-width;
+    background: Theme.surface; border-width: 1px; border-color: Theme.border; border-radius: 20px;
+    buttons := HorizontalLayout {
+        padding: 4px; spacing: 2px;
+        ActionButton {
+            height: 32px; icon: "grid"; icon-size: 16px;
+            text: root.compact ? "" : "Grid"; tip: "Grid";
+            quiet: true; primary: !root.rows; clicked => { root.rows = false; }
+        }
+        ActionButton {
+            height: 32px; icon: "rows"; icon-size: 16px;
+            text: root.compact ? "" : "Rows"; tip: "Rows";
+            quiet: true; primary: root.rows; clicked => { root.rows = true; }
+        }
+    }
+}

@@ -6,6 +6,8 @@ export component Icon inherits Image {
     colorize: root.tint;
     source: root.name == "bookmark" ? @image-url("../images/bookmark.svg")
         : root.name == "bookmark-filled" ? @image-url("../images/bookmark-filled.svg")
+        : root.name == "grid" ? @image-url("../images/grid.svg")
+        : root.name == "rows" ? @image-url("../images/rows.svg")
         : root.name == "home" ? @image-url("../images/home.svg")
         : root.name == "subscriptions" ? @image-url("../images/subscriptions.svg")
         : root.name == "history" ? @image-url("../images/history.svg")

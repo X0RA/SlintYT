@@ -408,6 +408,31 @@ fn current_quality(engine: &Mpv) -> Option<Update> {
     (quality.resolution > 0).then_some(Update::Quality(quality))
 }
 
+/// YouTube throttles open-ended requests for its direct streams, so mpv has to
+/// ask for them in the same 10 MiB pieces yt-dlp uses.
+const YOUTUBE_REQUEST_BYTES: &str = "10485760";
+
+/// Direct YouTube files only. HLS playlists and Twitch serve small segments.
+fn needs_chunked_requests(source: &str) -> bool {
+    source.contains(".googlevideo.com/videoplayback")
+}
+
+fn set_request_size(engine: &Mpv, source: &str) {
+    let chunked = needs_chunked_requests(source);
+    // Editing one key keeps any stream-lavf-o the user set in Settings.
+    // Older mpv or FFmpeg builds lack these options and just play unchunked.
+    let _ = if chunked {
+        let option = format!("request_size={YOUTUBE_REQUEST_BYTES}");
+        engine.command("change-list", &["stream-lavf-o", "append", &option])
+    } else {
+        engine.command("change-list", &["stream-lavf-o", "remove", "request_size"])
+    };
+    let _ = engine.set_property(
+        "curl-max-request-size",
+        if chunked { YOUTUBE_REQUEST_BYTES } else { "0" },
+    );
+}
+
 fn seek(
     engine: &Mpv,
     tracker: &mut Option<super::progress::Tracker>,
@@ -594,6 +619,7 @@ pub fn start(
                                 engine.set_property("pause", paused)?;
                                 engine.set_property("speed", f64::from(speed))?;
                                 engine.set_property("sid", "no")?;
+                                set_request_size(&engine, &source);
                                 let client = observer(&engine)?;
                                 #[cfg(test)]
                                 AUDIO_CHANNELS.store(0, Ordering::Release);
@@ -875,6 +901,33 @@ mod tests {
         assert_eq!(log_level_number("warn"), 30);
         assert_eq!(log_level_number("debug"), 60);
         assert_eq!(log_level_number("unknown"), 30);
+    }
+
+    #[test]
+    fn only_direct_youtube_streams_use_chunked_requests() {
+        assert!(needs_chunked_requests(
+            "edl://!new_stream;!no_clip;%9%https://rr1---sn-a.googlevideo.com/videoplayback?itag=398"
+        ));
+        for source in [
+            "https://manifest.googlevideo.com/api/manifest/hls_playlist/index.m3u8",
+            "https://usher.ttvnw.net/vod/123.m3u8",
+        ] {
+            assert!(!needs_chunked_requests(source));
+        }
+    }
+
+    #[test]
+    fn request_size_keeps_other_stream_options() {
+        let engine = Mpv::with_initializer(|init| {
+            init.set_option("vo", "null")?;
+            init.set_option("stream-lavf-o", "reconnect=1")
+        })
+        .unwrap();
+        let options = || engine.get_property::<String>("stream-lavf-o").unwrap();
+        set_request_size(&engine, "https://a.googlevideo.com/videoplayback?x=1");
+        assert_eq!(options(), "reconnect=1,request_size=10485760");
+        set_request_size(&engine, "https://usher.ttvnw.net/vod/123.m3u8");
+        assert_eq!(options(), "reconnect=1");
     }
 
     #[test]
